@@ -92,38 +92,50 @@ impl EcosystemVersions {
         format!("{DEFAULT_KSP2_GROUP_ARTIFACT}:{}", self.ksp2_version)
     }
 
-    pub fn load_with_overrides() -> Self {
+    /// Loads defaults from an explicit versions.toml path (if it exists).
+    pub fn from_file(path: &Path) -> Self {
         let mut cfg = Self::default();
-        if let Some(path) = discover_versions_file() {
-            if let Ok(raw) = fs::read_to_string(&path) {
-                apply_versions_toml(&mut cfg, &raw);
-                cfg.override_source = Some(path);
-            }
-        }
-        if let Ok(v) = env::var("RBUILD_KSP2_VERSION") {
-            let t = v.trim();
-            if !t.is_empty() {
-                cfg.ksp2_version = t.to_string();
-            }
-        }
-        if let Ok(v) = env::var("RBUILD_JVM_TARGET") {
-            let t = v.trim();
-            if !t.is_empty() {
-                cfg.jvm_target = t.to_string();
-            }
-        }
-        if let Ok(v) = env::var("RBUILD_REPOS") {
-            let list: Vec<String> = v
-                .split(',')
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .collect();
-            if !list.is_empty() {
-                cfg.default_repos = list;
-            }
+        if let Ok(raw) = fs::read_to_string(path) {
+            apply_versions_toml(&mut cfg, &raw);
+            cfg.override_source = Some(path.to_path_buf());
         }
         cfg
+    }
+
+    pub fn load_with_overrides() -> Self {
+        let mut cfg = match discover_versions_file() {
+            Some(path) => Self::from_file(&path),
+            None => Self::default(),
+        };
+        apply_env_overrides(&mut cfg);
+        cfg
+    }
+}
+
+/// Applies environment overrides (`RBUILD_KSP2_VERSION`, `RBUILD_JVM_TARGET`, `RBUILD_REPOS`).
+pub fn apply_env_overrides(cfg: &mut EcosystemVersions) {
+    if let Ok(v) = env::var("RBUILD_KSP2_VERSION") {
+        let t = v.trim();
+        if !t.is_empty() {
+            cfg.ksp2_version = t.to_string();
+        }
+    }
+    if let Ok(v) = env::var("RBUILD_JVM_TARGET") {
+        let t = v.trim();
+        if !t.is_empty() {
+            cfg.jvm_target = t.to_string();
+        }
+    }
+    if let Ok(v) = env::var("RBUILD_REPOS") {
+        let list: Vec<String> = v
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        if !list.is_empty() {
+            cfg.default_repos = list;
+        }
     }
 }
 

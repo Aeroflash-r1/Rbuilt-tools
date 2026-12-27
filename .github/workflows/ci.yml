@@ -83,6 +83,13 @@ jobs:
           rbuild --help >/dev/null
           rbuild -h >/dev/null
 
+      - name: Verify update --check
+        run: |
+          NO_COLOR=1 rbuild update --check > "$RUNNER_TEMP/update-check.log"
+          cat "$RUNNER_TEMP/update-check.log"
+          grep -q 'Android SDK' "$RUNNER_TEMP/update-check.log"
+          grep -q 'Version defaults' "$RUNNER_TEMP/update-check.log"
+
       - name: Build and verify sample-app
         run: |
           rbuild build rbuild/sample-app

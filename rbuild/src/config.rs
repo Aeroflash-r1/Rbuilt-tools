@@ -1352,7 +1352,7 @@ fn find_jdk_tool(name: &str) -> Result<PathBuf, String> {
     })
 }
 
-fn find_in_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_in_path(name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         let candidate = dir.join(name);
@@ -1446,7 +1446,7 @@ fn parse_version_key(name: &str, prefix: &str) -> Option<VersionKey> {
     Some((parts, tier, ext_num))
 }
 
-fn pick_highest_dir(parent: &Path, prefix: &str) -> Result<Option<String>, String> {
+pub(crate) fn pick_highest_dir(parent: &Path, prefix: &str) -> Result<Option<String>, String> {
     if !parent.is_dir() {
         return Ok(None);
     }

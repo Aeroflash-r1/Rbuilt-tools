@@ -23,6 +23,7 @@ mod resolver;
 mod test_runner;
 mod timings;
 mod ui;
+mod update;
 mod versions;
 mod view_binding;
 mod watch;
@@ -65,6 +66,8 @@ struct CliArgs {
     out_dir: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     clean_shared_cache: bool,
+    update_check: bool,
+    versions_file: Option<PathBuf>,
     build_type: BuildType,
     build_type_name: Option<String>,
     flavor: Option<String>,
@@ -174,7 +177,12 @@ fn print_usage() {
         (
             "doctor",
             "[--json]",
-            "Diagnose SDK, NDK, JDK, and RAM tuning",
+            "Diagnose SDK, NDK, JDK, and host tuning",
+        ),
+        (
+            "update",
+            "[--check] [--versions-file <path>]",
+            "Check or update Android SDK tools and version defaults",
         ),
         ("version", "", "Show rbuild version and host target"),
     ];
@@ -239,6 +247,14 @@ fn print_usage() {
         ),
         ("--timings <path>", "Write Chrome Trace Event JSON profile"),
         ("--out <dir>", "Override output directory (default: ./out)"),
+        (
+            "--check",
+            "For `update`: only report available SDK/tool updates",
+        ),
+        (
+            "--versions-file <path>",
+            "For `update`: versions.toml path (default: user config)",
+        ),
     ];
     for (flag, desc) in flags {
         eprintln!("  {}  {}", st.accent(&format!("{flag:<25}")), desc);
@@ -297,6 +313,8 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut out_dir = None;
     let mut cache_dir = None;
     let mut clean_shared_cache = false;
+    let mut update_check = false;
+    let mut versions_file = None;
     let mut build_type = BuildType::Debug;
     let mut build_type_name = None;
     let mut flavor = None;
@@ -400,6 +418,12 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             "--json" => json_output = true,
             "--cache" => {}
             "--shared-cache" => clean_shared_cache = true,
+            "--check" => update_check = true,
+            "--versions-file" => {
+                i += 1;
+                let v = args.get(i).ok_or("--versions-file requires a path")?;
+                versions_file = Some(PathBuf::from(v));
+            }
             "--max-cycles" => {
                 i += 1;
                 let v = args.get(i).ok_or("--max-cycles requires a number")?;
@@ -479,6 +503,8 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                     out_dir,
                     cache_dir,
                     clean_shared_cache,
+                    update_check,
+                    versions_file,
                     build_type,
                     build_type_name,
                     flavor,
@@ -533,6 +559,8 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         out_dir,
         cache_dir,
         clean_shared_cache,
+        update_check,
+        versions_file,
         build_type,
         build_type_name,
         flavor,
@@ -1102,6 +1130,15 @@ fn run() -> Result<(), String> {
                 st.dim("hint:"),
                 norm
             );
+            Ok(())
+        }
+        "update" => {
+            update::run_update(
+                cli.update_check,
+                cli.overrides.sdk_root.as_deref(),
+                cli.versions_file.as_deref(),
+                cli.offline,
+            )?;
             Ok(())
         }
         "daemon" => {

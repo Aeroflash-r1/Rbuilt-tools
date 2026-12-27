@@ -65,6 +65,15 @@ rbuild doctor                          # inspect SDK, JDK, kotlinc, R8, and plug
 
 ## Updating Android / Kotlin tools
 
+Check for newer stable tools and optionally apply them:
+
+```bash
+rbuild update --check   # read-only: latest stable platform/build-tools + KSP2/Compose defaults
+rbuild update            # install missing SDK packages via sdkmanager and write versions.toml
+```
+
+`rbuild update` is opt-in: normal builds never silently upgrade tools. It preserves comments and unmanaged keys in `versions.toml`; use `--sdk <path>` to choose an SDK and `--versions-file <path>` to choose the config file.
+
 SDK `build-tools` and `platforms` are auto-detected from the highest installed versions (override per project with `compile_sdk` / `build_tools`, or with `--platform` / `--build-tools` / `RBUILD_PLATFORM` / `RBUILD_BUILD_TOOLS`). Kotlin comes from `kotlinc` on `PATH` or `KOTLINC`.
 
 For ecosystem defaults, no rebuild is needed: create `~/.config/rbuild/versions.toml` (or set `RBUILD_VERSIONS_FILE=/path/to/versions.toml`):

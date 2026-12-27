@@ -1253,6 +1253,16 @@ fn should_fallback_http11(code: Option<i32>) -> bool {
     matches!(code, Some(35 | 56 | 92))
 }
 
+/// Fetches a URL as text using the same resilient curl behavior as dependency resolution.
+/// Returns `Ok(None)` on HTTP 404 and `Err` on transport/other failures.
+pub fn fetch_url_text(url: &str) -> Result<Option<String>, String> {
+    match curl_get_text_resilient(url) {
+        FetchTextOutcome::Found(body) => Ok(Some(body)),
+        FetchTextOutcome::NotFound => Ok(None),
+        FetchTextOutcome::NetworkError(err) => Err(err),
+    }
+}
+
 fn curl_get_text_resilient(url: &str) -> FetchTextOutcome {
     let mut use_http11 = false;
     let mut use_ipv4 = false;

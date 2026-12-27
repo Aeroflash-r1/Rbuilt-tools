@@ -1,0 +1,49 @@
+# rbuild
+
+Pure-Rust Android & Wear OS build system for Linux and Termux ARM64 — build APKs and App Bundles without Gradle or AGP.
+
+## Highlights
+
+- Builds APKs and `.aab` bundles with Kotlin, Java, Jetpack Compose, KSP2, R8/resource shrinking, NDK, View Binding, and 16 KB page alignment.
+- Fast dependency resolution with Maven metadata, shared caches, warm Kotlin/D8 daemons, incremental Kotlin compilation, and content-addressed build caching.
+- Zero external Rust crates and a small (~1.9 MB) release binary, tuned for 4–6 GB Android devices.
+- Deterministic APK/ZIP output, parseable build summaries, prioritized warnings, and clear offline/remote cache support.
+
+## Install (Termux)
+
+```bash
+git clone https://github.com/Aeroflash-r1/Rbuilt-tools.git
+cd Rbuilt-tools/rbuild
+./scripts/install-termux.sh
+```
+
+Point rbuild at your Android SDK, then check the toolchain:
+
+```bash
+export ANDROID_SDK_ROOT="$HOME/android-sdk"
+rbuild doctor
+```
+
+## Quick start
+
+```bash
+rbuild init my-app --phone --compose   # scaffold a project
+rbuild build my-app                    # debug APK
+rbuild build my-app --release          # release APK (R8)
+rbuild build my-app --release --bundle # release App Bundle (.aab)
+rbuild test my-app                     # JVM unit tests
+```
+
+## Samples
+
+- `rbuild/sample-app` — minimal Kotlin app.
+- `rbuild/samples/compose-m3-app` — Compose Material 3 app with external dependencies.
+- `rbuild/samples/phone-wear-workspace` — multi-module phone + Wear OS workspace.
+
+## Documentation
+
+Full command reference, `rbuild.toml` options, plugins/KSP, tool-version overrides, caching, memory tuning, and remote cache setup: [`rbuild/README.md`](rbuild/README.md).
+
+## Requirements
+
+Linux or Termux (aarch64), JDK 17+, `kotlinc`, Android SDK platform/build-tools, `curl`, and Rust 1.89+ to build from source.

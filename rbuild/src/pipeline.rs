@@ -1,0 +1,4178 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::aab::assemble_aab;
+use crate::aar::extract_aar;
+use crate::bytecode::{run_bytecode_transforms, BytecodeTransformContext};
+use crate::cas::{hash_file_into, sha256_bytes, sha256_file, shared_cache_dir, CasCache, Sha256};
+use crate::class_abi;
+use crate::codegen::generate_build_config_with_variant;
+use crate::config::{
+    check_library_compile_sdk_mismatch, resolve_variant, BuildType, ModuleConfig, ModuleKind,
+    ResolvedSigning, SigningConfig, Toolchain, WorkspaceConfig,
+};
+use crate::d8_batch::{
+    d8_batch_cache_key, plan_d8_batches, run_d8_batch, run_d8_classes_incremental, run_d8_dex,
+    run_warm_sign, run_warm_verify, D8BatchJob, D8DexRequest, D8JarItem, WarmSignRequest,
+    D8_ISOLATED_JAR_BYTES, D8_MAX_BATCH_BYTES, D8_MAX_BATCH_JARS,
+};
+use crate::deflate::DeflateLevel;
+use crate::ksp::{ksp_cache_tag, run_ksp2, KspRequest};
+use crate::kt_daemon::{
+    compile_incremental_with_daemon, compile_with_daemon, ensure_daemon_running,
+    format_compiled_files_summary, IcCompileOutcome, IncrementalKotlinRequest,
+};
+use crate::manifest::validate_manifest;
+use crate::manifest_merge::merge_manifests_with_variant;
+use crate::ndk::{build_module_native, check_elf_16k_alignment, ELF_PAGE_SIZE_16K};
+use crate::plugins::{
+    append_resolved_plugin_args, expand_workspace_plugins, generate_google_services_xml,
+    resolve_google_services_json, resolve_module_compiler_plugins, run_build_hooks,
+};
+use crate::resolver::resolve_dependencies_with_excludes;
+use crate::ui::{fmt_bytes, format_command_failure, LiveProgress};
+use crate::versions::{cpu_worker_count, jvm_heap_arg_for, JvmHeapProfile};
+use crate::view_binding::{classpath_has_androidx_viewbinding, generate_view_bindings};
+use crate::workspace::{resolve_build_order, validate_workspace_policies};
+use crate::zip_append::append_files_to_apk_with_level;
+
+#[derive(Debug, Clone, Copy)]
+pub struct BuildOptions<'a> {
+    pub build_type: BuildType,
+    pub build_type_name: Option<&'a str>,
+    pub flavor: Option<&'a str>,
+    pub bundle: bool,
+    pub shrink: bool,
+    pub use_daemon: bool,
+    pub offline: bool,
+    pub signing_override: Option<&'a SigningConfig>,
+    pub compose_reports_dir: Option<&'a Path>,
+}
+
+pub struct StageReport {
+    pub label: String,
+    pub duration: Duration,
+    pub cache_hit: bool,
+}
+
+pub struct BuildResult {
+    pub artifact_path: PathBuf,
+    pub artifact_bytes: u64,
+    pub total_duration: Duration,
+    pub stages: Vec<StageReport>,
+    pub warnings: Vec<String>,
+    pub verify_output: String,
+    pub application_id: String,
+}
+
+fn collect_files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| format!("failed to list {}: {e}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("failed to read dir entry in {}: {e}", dir.display()))?;
+    entries.sort_by_key(|e| e.path());
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(&path, ext, out)?;
+        } else if ext.is_empty() || path.extension().and_then(|s| s.to_str()) == Some(ext) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn collect_mapped_dir(
+    root: &Path,
+    zip_prefix: &str,
+    out: &mut BTreeMap<String, PathBuf>,
+) -> Result<(), String> {
+    if !root.is_dir() {
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    collect_files(root, "", &mut files)?;
+    for f in files {
+        let rel = f
+            .strip_prefix(root)
+            .unwrap_or(&f)
+            .to_string_lossy()
+            .replace('\\', "/");
+        out.insert(format!("{zip_prefix}/{rel}"), f);
+    }
+    Ok(())
+}
+
+fn collect_ksp_resources(
+    res_dir: &Path,
+    pg_out: &mut Vec<(String, PathBuf)>,
+    extra_out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    if !res_dir.is_dir() {
+        return Ok(());
+    }
+    let mut rfiles = Vec::new();
+    collect_files(res_dir, "", &mut rfiles)?;
+    for rf in rfiles {
+        let rel = rf
+            .strip_prefix(res_dir)
+            .unwrap_or(&rf)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.starts_with("META-INF/proguard/") || rel.starts_with("META-INF/com.android.tools/") {
+            pg_out.push((rel, rf));
+        } else {
+            extra_out.push((rel, rf));
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    collect_files(src, "", &mut files)?;
+    for f in files {
+        let rel = f.strip_prefix(src).unwrap_or(&f);
+        let dest = dst.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
+        fs::copy(&f, &dest)
+            .map_err(|e| format!("failed to copy {} -> {}: {e}", f.display(), dest.display()))?;
+    }
+    Ok(())
+}
+
+fn hash_dir_files(hasher: &mut Sha256, prefix: &str, dir: &Path, ext: &str) -> Result<(), String> {
+    let mut files = Vec::new();
+    collect_files(dir, ext, &mut files)?;
+    for f in files {
+        let rel = f
+            .strip_prefix(dir)
+            .unwrap_or(&f)
+            .to_string_lossy()
+            .into_owned();
+        hash_file_into(hasher, &format!("{prefix}/{rel}"), &f)?;
+    }
+    Ok(())
+}
+
+fn collect_kt_sources(module: &ModuleConfig, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    collect_files(&module.kotlin_dir, "kt", out)?;
+    if module.java_dir != module.kotlin_dir {
+        collect_files(&module.java_dir, "kt", out)?;
+    }
+    Ok(())
+}
+
+fn hash_kt_sources(hasher: &mut Sha256, module: &ModuleConfig) -> Result<(), String> {
+    hash_dir_files(hasher, "kt", &module.kotlin_dir, "kt")?;
+    if module.java_dir != module.kotlin_dir {
+        hash_dir_files(hasher, "java-kt", &module.java_dir, "kt")?;
+    }
+    Ok(())
+}
+
+fn format_kt_stage_label(
+    name: &str,
+    compose: bool,
+    serialization: bool,
+    plugin_tags: &[String],
+    used_daemon: bool,
+    used_ic: bool,
+    compiled_summary: Option<&str>,
+) -> String {
+    let mut tags: Vec<&str> = Vec::new();
+    if compose {
+        tags.push("+compose");
+    }
+    if serialization {
+        tags.push("+serial");
+    }
+    for pt in plugin_tags {
+        if !tags.contains(&pt.as_str()) {
+            tags.push(pt.as_str());
+        }
+    }
+    if used_daemon {
+        tags.push(if used_ic { "daemon+ic" } else { "daemon" });
+    }
+    if let Some(s) = compiled_summary {
+        tags.push(s);
+    }
+    if tags.is_empty() {
+        format!("kotlinc :{name}")
+    } else {
+        format!("kotlinc :{name} ({})", tags.join(", "))
+    }
+}
+
+fn run_cmd(label: &str, cmd: &mut Command) -> Result<String, String> {
+    run_cmd_logged(label, cmd, None)
+}
+
+fn run_cmd_logged(
+    label: &str,
+    cmd: &mut Command,
+    out_dir: Option<&Path>,
+) -> Result<String, String> {
+    let output = cmd
+        .output()
+        .map_err(|e| format!("{label} failed to spawn {:?}: {e}", cmd.get_program()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        let combined = format!("{stdout}{stderr}");
+        return Err(format_command_failure(
+            label,
+            &output.status.to_string(),
+            &combined,
+            out_dir,
+        ));
+    }
+    Ok(format!("{stdout}{stderr}"))
+}
+
+fn r8_supports_android_resources(
+    java: &Path,
+    d8_jar: &Path,
+    build_tools_version: &str,
+    cas_root: &Path,
+) -> bool {
+    static MEM_CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let cache = MEM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache_key = format!("{}|{build_tools_version}", d8_jar.display());
+    if let Ok(guard) = cache.lock() {
+        if let Some(&v) = guard.get(&cache_key) {
+            return v;
+        }
+    }
+
+    let safe_bt: String = build_tools_version
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let disk_marker = cas_root
+        .join("worker")
+        .join(format!("r8-res-probe-{safe_bt}.txt"));
+    if let Ok(raw) = fs::read_to_string(&disk_marker) {
+        let supported = raw.trim() == "1";
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(cache_key, supported);
+        }
+        return supported;
+    }
+
+    let supported = Command::new(java)
+        .arg("-Xmx256m")
+        .arg("-cp")
+        .arg(d8_jar)
+        .arg("com.android.tools.r8.R8")
+        .arg("--help")
+        .output()
+        .map(|out| {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            text.contains("--android-resources")
+        })
+        .unwrap_or(false);
+
+    if let Some(parent) = disk_marker.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&disk_marker, if supported { "1" } else { "0" });
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cache_key, supported);
+    }
+    supported
+}
+
+fn extract_r8_warnings(output: &str) -> Vec<String> {
+    const MAX_WARNINGS: usize = 20;
+    const META_MARKER: &str = "Provided Metadata instance has version";
+    let mut seen = BTreeSet::new();
+    let mut meta_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dup_meta_inf = 0usize;
+    let mut saw_meta_parse_banner = false;
+    let mut out = Vec::new();
+    let mut dropped = 0usize;
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(pos) = line.find(META_MARKER) {
+            let reason = line[pos..].to_string();
+            *meta_counts.entry(reason).or_insert(0) += 1;
+            continue;
+        }
+        if line.contains("An error occurred when parsing kotlin metadata") {
+            saw_meta_parse_banner = true;
+            continue;
+        }
+        if line.contains("Resource 'META-INF/") && line.contains("already exists") {
+            dup_meta_inf += 1;
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let is_warn = lower.starts_with("warning:") || lower.starts_with("warning in ");
+        if is_warn && seen.insert(line.to_string()) {
+            if out.len() < MAX_WARNINGS {
+                out.push(format!("r8: {line}"));
+            } else {
+                dropped += 1;
+            }
+        }
+    }
+    if dropped > 0 {
+        out.push(format!("r8: ... and {dropped} more warning(s)"));
+    }
+    if dup_meta_inf > 0 {
+        out.push(format!(
+            "r8: {dup_meta_inf} duplicate META-INF resource warning(s) ignored"
+        ));
+    }
+    for (reason, count) in meta_counts {
+        if count == 1 {
+            out.push(format!("r8: {reason}"));
+        } else {
+            out.push(format!("r8: {count} classes: {reason}"));
+        }
+    }
+    if saw_meta_parse_banner && out.iter().all(|w| !w.contains(META_MARKER)) {
+        out.push(
+            "r8: Kotlin metadata version mismatch (update build-tools/R8 to match kotlinc)"
+                .to_string(),
+        );
+    }
+    out
+}
+
+fn debug_keystore_path(project_dir: &Path) -> PathBuf {
+    if let Some(cfg_dir) = crate::versions::user_config_dir() {
+        return cfg_dir.join("debug.keystore");
+    }
+    project_dir.join(".rbuild").join("debug.keystore")
+}
+
+fn ensure_debug_keystore(toolchain: &Toolchain, project_dir: &Path) -> Result<PathBuf, String> {
+    let ks = debug_keystore_path(project_dir);
+    if ks.is_file() {
+        return Ok(ks);
+    }
+    if let Some(parent) = ks.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let mut cmd = Command::new(&toolchain.keytool);
+    cmd.args(["-genkeypair", "-v", "-keystore"]).arg(&ks).args([
+        "-storepass",
+        "android",
+        "-alias",
+        "androiddebugkey",
+        "-keypass",
+        "android",
+        "-keyalg",
+        "RSA",
+        "-keysize",
+        "2048",
+        "-validity",
+        "10000",
+        "-dname",
+        "CN=Android Debug,O=rbuild,C=US",
+    ]);
+    run_cmd("keytool", &mut cmd)?;
+    Ok(ks)
+}
+
+fn resolve_signing_for_build(
+    build_type: BuildType,
+    signing_override: Option<&SigningConfig>,
+    ws_signing: Option<&SigningConfig>,
+    toolchain: &Toolchain,
+    project_dir: &Path,
+) -> Result<ResolvedSigning, String> {
+    let active_signing = match build_type {
+        BuildType::Release => signing_override.or(ws_signing),
+        BuildType::Debug => signing_override,
+    };
+    match active_signing {
+        Some(cfg) => cfg.resolve(),
+        None => {
+            if build_type == BuildType::Release {
+                return Err(
+                    "release builds cannot use the debug keystore; configure [signing] in rbuild.toml or pass --ks <path> --ks-alias <alias>"
+                        .to_string(),
+                );
+            }
+            let ks = ensure_debug_keystore(toolchain, project_dir)?;
+            Ok(ResolvedSigning {
+                store_file: ks,
+                key_alias: "androiddebugkey".to_string(),
+                store_password: "android".to_string(),
+                key_password: "android".to_string(),
+                is_debug: true,
+            })
+        }
+    }
+}
+
+fn build_compose_args(
+    args: &mut Vec<String>,
+    module: &ModuleConfig,
+    toolchain: &Toolchain,
+    build_type: BuildType,
+    reports_dir: Option<&Path>,
+) -> Result<(), String> {
+    if !module.compose {
+        return Ok(());
+    }
+    let plugin = toolchain.compose_plugin.as_ref().ok_or_else(|| {
+        format!(
+            "module '{}' sets compose = true, but compose-compiler-plugin.jar was not found next to kotlinc",
+            module.name
+        )
+    })?;
+    let source_info = matches!(build_type, BuildType::Debug);
+    args.push(format!("-Xplugin={}", plugin.display()));
+    args.push("-P".to_string());
+    args.push(format!(
+        "plugin:androidx.compose.compiler.plugins.kotlin:sourceInformation={source_info}"
+    ));
+    if let Some(dir) = reports_dir {
+        fs::create_dir_all(dir).map_err(|e| {
+            format!(
+                "failed to create Compose reports dir {}: {e}",
+                dir.display()
+            )
+        })?;
+        args.push("-P".to_string());
+        args.push(format!(
+            "plugin:androidx.compose.compiler.plugins.kotlin:reportsDestination={}",
+            dir.display()
+        ));
+        args.push("-P".to_string());
+        args.push(format!(
+            "plugin:androidx.compose.compiler.plugins.kotlin:metricsDestination={}",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn build_serialization_args(
+    args: &mut Vec<String>,
+    module: &ModuleConfig,
+    toolchain: &Toolchain,
+) -> Result<(), String> {
+    if !module.serialization {
+        return Ok(());
+    }
+    let plugin = toolchain.serialization_plugin.as_ref().ok_or_else(|| {
+        format!(
+            "module '{}' sets serialization = true, but kotlinx-serialization-compiler-plugin.jar was not found next to kotlinc",
+            module.name
+        )
+    })?;
+    args.push(format!("-Xplugin={}", plugin.display()));
+    Ok(())
+}
+
+/// Compiles Kotlin sources via the warm resident Kotlin daemon when enabled and available,
+/// falling back cleanly to the `kotlinc` CLI otherwise. Returns `true` if daemon was used.
+pub(crate) fn run_kotlinc_shared(
+    label: &str,
+    args: &[String],
+    toolchain: &Toolchain,
+    cas: &CasCache,
+    use_daemon: bool,
+    warnings: &mut Vec<String>,
+) -> Result<bool, String> {
+    run_kotlinc(label, args, toolchain, cas, use_daemon, None, warnings)
+}
+
+fn run_kotlinc(
+    label: &str,
+    args: &[String],
+    toolchain: &Toolchain,
+    cas: &CasCache,
+    use_daemon: bool,
+    out_dir: Option<&Path>,
+    warnings: &mut Vec<String>,
+) -> Result<bool, String> {
+    if use_daemon && toolchain.kotlin_compiler_jar.is_some() {
+        match ensure_daemon_running(toolchain, cas.root()) {
+            Ok(state) => match compile_with_daemon(&state, args) {
+                Ok(_) => return Ok(true),
+                Err(err) if err.starts_with("kotlinc daemon exited with") => {
+                    let (status_line, body) = err.split_once('\n').unwrap_or((&err, ""));
+                    return Err(format_command_failure(label, status_line, body, out_dir));
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "Kotlin daemon unavailable ({err}); fell back to kotlinc CLI"
+                    ));
+                }
+            },
+            Err(err) => {
+                warnings.push(format!(
+                    "Kotlin daemon unavailable ({err}); fell back to kotlinc CLI"
+                ));
+            }
+        }
+    }
+    let mut cmd = Command::new(&toolchain.kotlinc);
+    for a in args {
+        cmd.arg(a);
+    }
+    run_cmd_logged(label, &mut cmd, out_dir)?;
+    Ok(false)
+}
+
+struct KotlincRunInfo {
+    used_daemon: bool,
+    used_ic: bool,
+    compiled_summary: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_kotlinc_maybe_ic(
+    label: &str,
+    target_id: &str,
+    project_dir: &Path,
+    out_classes_dir: &Path,
+    kt_sources: &[PathBuf],
+    flags: &[String],
+    cp_hash: &str,
+    flags_hash: &str,
+    toolchain: &Toolchain,
+    cas: &CasCache,
+    use_daemon: bool,
+    allow_ic: bool,
+    out_dir: Option<&Path>,
+    warnings: &mut Vec<String>,
+) -> Result<KotlincRunInfo, String> {
+    if allow_ic && use_daemon && cas.is_enabled() && toolchain.kotlin_compiler_jar.is_some() {
+        match compile_incremental_with_daemon(IncrementalKotlinRequest {
+            label,
+            target_id,
+            project_dir,
+            out_classes_dir,
+            kt_sources,
+            flags,
+            cp_hash,
+            flags_hash,
+            toolchain,
+            cache_root: cas.root(),
+        }) {
+            Ok(IcCompileOutcome::Compiled {
+                incremental,
+                compiled_files,
+                fallback_reason,
+                timings_ms,
+            }) => {
+                if let Some(reason) = fallback_reason {
+                    warnings.push(format!("{label}: fell back to full compile ({reason})"));
+                }
+                if std::env::var_os("RBUILD_PROFILE_IC").is_some_and(|v| v != "0" && !v.is_empty())
+                {
+                    let parts: Vec<String> = timings_ms
+                        .iter()
+                        .map(|(k, ms)| format!("{k}={ms}ms"))
+                        .collect();
+                    eprintln!("  [ic-profile {label}] {}", parts.join(" "));
+                }
+                let summary = format_compiled_files_summary(&compiled_files, kt_sources.len());
+                return Ok(KotlincRunInfo {
+                    used_daemon: true,
+                    used_ic: incremental,
+                    compiled_summary: Some(summary),
+                });
+            }
+            Ok(IcCompileOutcome::CompiledOnDaemon { fallback_reason }) => {
+                warnings.push(format!(
+                    "{label}: incremental Kotlin unavailable ({fallback_reason}); fell back to full compile on daemon"
+                ));
+                return Ok(KotlincRunInfo {
+                    used_daemon: true,
+                    used_ic: false,
+                    compiled_summary: Some(format!("full {} files", kt_sources.len())),
+                });
+            }
+            Ok(IcCompileOutcome::FallbackUnavailable(reason)) => {
+                warnings.push(format!(
+                    "{label}: incremental Kotlin unavailable ({reason}); fell back to full compile"
+                ));
+            }
+            Err(err)
+                if err.starts_with("kotlinc daemon exited with")
+                    || err.contains("] kotlinc daemon exited with") =>
+            {
+                let stripped = err
+                    .split_once("] ")
+                    .filter(|(p, r)| {
+                        p.starts_with('[') && r.starts_with("kotlinc daemon exited with")
+                    })
+                    .map(|(_, r)| r)
+                    .unwrap_or(err.as_str());
+                let (status_line, body) = stripped.split_once('\n').unwrap_or((stripped, ""));
+                return Err(format_command_failure(label, status_line, body, out_dir));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let mut full_args = flags.to_vec();
+    full_args.push("-d".to_string());
+    full_args.push(out_classes_dir.display().to_string());
+    for src in kt_sources {
+        full_args.push(src.display().to_string());
+    }
+    let used_daemon = run_kotlinc(
+        label, &full_args, toolchain, cas, use_daemon, out_dir, warnings,
+    )?;
+    Ok(KotlincRunInfo {
+        used_daemon,
+        used_ic: false,
+        compiled_summary: Some(format!("full {} files", kt_sources.len())),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DexClassManifest {
+    bt_version: String,
+    min_sdk: u32,
+    build_type: String,
+    cp_hash: String,
+    classes: std::collections::BTreeMap<String, String>,
+}
+
+impl DexClassManifest {
+    fn parse(raw: &str) -> Option<Self> {
+        let mut lines = raw.lines();
+        if lines.next()?.trim() != "dex-manifest-v1" {
+            return None;
+        }
+        let bt_version = lines.next()?.strip_prefix("bt=")?.trim().to_string();
+        let min_sdk = lines
+            .next()?
+            .strip_prefix("min_sdk=")?
+            .trim()
+            .parse::<u32>()
+            .ok()?;
+        let build_type = lines.next()?.strip_prefix("mode=")?.trim().to_string();
+        let cp_hash = lines.next()?.strip_prefix("cp=")?.trim().to_string();
+        let mut classes = std::collections::BTreeMap::new();
+        for line in lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let (hash, rel) = line.split_once('|')?;
+            classes.insert(rel.to_string(), hash.to_string());
+        }
+        Some(Self {
+            bt_version,
+            min_sdk,
+            build_type,
+            cp_hash,
+            classes,
+        })
+    }
+
+    fn serialize(&self) -> String {
+        let mut out = format!(
+            "dex-manifest-v1\nbt={}\nmin_sdk={}\nmode={}\ncp={}\n",
+            self.bt_version, self.min_sdk, self.build_type, self.cp_hash
+        );
+        for (rel, hash) in &self.classes {
+            out.push_str(hash);
+            out.push('|');
+            out.push_str(rel);
+            out.push('\n');
+        }
+        out
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DexClassDiff {
+    incremental_possible: bool,
+    invalidated_reason: Option<String>,
+    changed: Vec<String>,
+    removed: Vec<String>,
+}
+
+fn compute_dex_class_diff(
+    prev: Option<&DexClassManifest>,
+    bt_version: &str,
+    min_sdk: u32,
+    build_type: &str,
+    cp_hash: &str,
+    current: &std::collections::BTreeMap<String, String>,
+    per_class_dir: &Path,
+) -> DexClassDiff {
+    let Some(prev) = prev else {
+        return DexClassDiff {
+            incremental_possible: false,
+            invalidated_reason: None,
+            changed: current.keys().cloned().collect(),
+            removed: Vec::new(),
+        };
+    };
+    let reason = if prev.bt_version != bt_version {
+        Some("build-tools version changed".to_string())
+    } else if prev.min_sdk != min_sdk {
+        Some("minSdk changed".to_string())
+    } else if prev.build_type != build_type {
+        Some("build type changed".to_string())
+    } else if prev.cp_hash != cp_hash {
+        Some("desugar classpath changed".to_string())
+    } else {
+        None
+    };
+    if reason.is_some() {
+        return DexClassDiff {
+            incremental_possible: false,
+            invalidated_reason: reason,
+            changed: current.keys().cloned().collect(),
+            removed: Vec::new(),
+        };
+    }
+    let mut changed = Vec::new();
+    for (rel, hash) in current {
+        let dex_path = class_rel_to_dex_path(per_class_dir, rel);
+        match prev.classes.get(rel) {
+            Some(old) if old == hash && dex_path.is_file() => {}
+            _ => changed.push(rel.clone()),
+        }
+    }
+    let mut removed = Vec::new();
+    for old_rel in prev.classes.keys() {
+        if !current.contains_key(old_rel) {
+            removed.push(old_rel.clone());
+        }
+    }
+    DexClassDiff {
+        incremental_possible: true,
+        invalidated_reason: None,
+        changed,
+        removed,
+    }
+}
+
+fn class_rel_to_dex_path(per_class_dir: &Path, rel_class: &str) -> PathBuf {
+    let stem = rel_class.strip_suffix(".class").unwrap_or(rel_class);
+    per_class_dir.join(format!("{stem}.dex"))
+}
+
+type ClassRelMap = std::collections::BTreeMap<String, (PathBuf, String)>;
+
+fn collect_classes_by_pkg_rel(roots: &[PathBuf]) -> Result<(ClassRelMap, Vec<PathBuf>), String> {
+    let mut by_rel = std::collections::BTreeMap::new();
+    let mut ordered = Vec::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_files(root, "class", &mut files)?;
+        files.sort();
+        for f in files {
+            if let Ok(rel) = f.strip_prefix(root) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                let hash = sha256_file(&f)?;
+                by_rel.insert(rel_str, (f.clone(), hash));
+                ordered.push(f);
+            }
+        }
+    }
+    ordered.sort();
+    Ok((by_rel, ordered))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_d8_app_maybe_incremental(
+    target_id: &str,
+    class_roots: &[PathBuf],
+    libs: &[PathBuf],
+    classpath: &[PathBuf],
+    out_dex_dir: &Path,
+    min_sdk: u32,
+    build_type: BuildType,
+    merge_intermediate: bool,
+    cp_hash: &str,
+    toolchain: &Toolchain,
+    cas: &CasCache,
+    fallback_work_dir: &Path,
+    use_daemon: bool,
+    warnings: &mut Vec<String>,
+) -> Result<(bool, String), String> {
+    let (by_rel, all_files) = collect_classes_by_pkg_rel(class_roots)?;
+    let total = all_files.len();
+    if min_sdk < 24 {
+        warnings.push(format!(
+            "d8 app: incremental per-class dexing requires minSdk >= 24 (got {min_sdk}); running full d8"
+        ));
+        let used_daemon = run_d8_dex(D8DexRequest {
+            inputs: &all_files,
+            libs,
+            classpath,
+            out_dir: out_dex_dir,
+            min_sdk,
+            build_type,
+            intermediate: merge_intermediate,
+            toolchain,
+            cache_root: cas.root(),
+            use_daemon,
+        })?;
+        let dtag = if used_daemon { ", daemon" } else { "" };
+        return Ok((used_daemon, format!("d8 app ({total} classes{dtag})")));
+    }
+
+    let ic_dir = if cas.is_enabled() {
+        cas.root().join("dex-classes").join(target_id)
+    } else {
+        fallback_work_dir.join("class-dex")
+    };
+    let _dex_cache_lock = crate::lock::FileLock::acquire(
+        &cas.root()
+            .join("dex-classes")
+            .join(format!("{target_id}.lock")),
+        &format!("app dex cache {target_id}"),
+        Some(std::time::Duration::from_secs(300)),
+    )?;
+    let per_class_dir = ic_dir.join("dex");
+    let manifest_path = ic_dir.join("dex-manifest.txt");
+
+    let current_hashes: std::collections::BTreeMap<String, String> = by_rel
+        .iter()
+        .map(|(k, (_, h))| (k.clone(), h.clone()))
+        .collect();
+    let prev_manifest = fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|s| DexClassManifest::parse(&s));
+
+    let diff = compute_dex_class_diff(
+        prev_manifest.as_ref(),
+        &toolchain.build_tools_version,
+        min_sdk,
+        build_type.as_str(),
+        cp_hash,
+        &current_hashes,
+        &per_class_dir,
+    );
+
+    let is_inc = diff.incremental_possible;
+    if !is_inc {
+        if let Some(reason) = &diff.invalidated_reason {
+            warnings.push(format!(
+                "d8 app: per-class dex cache invalidated ({reason}); re-dexing all {total} classes"
+            ));
+        }
+        let _ = fs::remove_dir_all(&ic_dir);
+    }
+    fs::create_dir_all(&per_class_dir)
+        .map_err(|e| format!("mkdir {} failed: {e}", per_class_dir.display()))?;
+
+    for rem in &diff.removed {
+        let stale = class_rel_to_dex_path(&per_class_dir, rem);
+        if stale.exists() {
+            let _ = fs::remove_file(&stale);
+        }
+    }
+
+    let changed_inputs: Vec<PathBuf> = diff
+        .changed
+        .iter()
+        .filter_map(|rel| by_rel.get(rel).map(|(p, _)| p.clone()))
+        .collect();
+
+    let mut used_daemon = false;
+    if !changed_inputs.is_empty() {
+        let step_res = run_d8_classes_incremental(D8DexRequest {
+            inputs: &changed_inputs,
+            libs,
+            classpath,
+            out_dir: &per_class_dir,
+            min_sdk,
+            build_type,
+            intermediate: true,
+            toolchain,
+            cache_root: cas.root(),
+            use_daemon,
+        });
+        match step_res {
+            Ok(d) => used_daemon = d,
+            Err(err) => {
+                let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or(&err);
+                warnings.push(format!(
+                    "d8 app: incremental per-class dexing failed ({first}); falling back to full d8"
+                ));
+                let _ = fs::remove_dir_all(&ic_dir);
+                let _ = fs::remove_dir_all(out_dex_dir);
+                let used = run_d8_dex(D8DexRequest {
+                    inputs: &all_files,
+                    libs,
+                    classpath,
+                    out_dir: out_dex_dir,
+                    min_sdk,
+                    build_type,
+                    intermediate: merge_intermediate,
+                    toolchain,
+                    cache_root: cas.root(),
+                    use_daemon,
+                })?;
+                let dtag = if used { ", daemon" } else { "" };
+                return Ok((used, format!("d8 app ({total} classes{dtag})")));
+            }
+        }
+    }
+
+    let mut per_dex_files = Vec::new();
+    collect_files(&per_class_dir, "dex", &mut per_dex_files)?;
+    per_dex_files.sort();
+    if per_dex_files.is_empty() && !all_files.is_empty() {
+        warnings.push(
+            "d8 app: per-class dex cache produced no .dex files; falling back to full d8"
+                .to_string(),
+        );
+        let _ = fs::remove_dir_all(&ic_dir);
+        let used = run_d8_dex(D8DexRequest {
+            inputs: &all_files,
+            libs,
+            classpath,
+            out_dir: out_dex_dir,
+            min_sdk,
+            build_type,
+            intermediate: merge_intermediate,
+            toolchain,
+            cache_root: cas.root(),
+            use_daemon,
+        })?;
+        let dtag = if used { ", daemon" } else { "" };
+        return Ok((used, format!("d8 app ({total} classes{dtag})")));
+    }
+
+    let _ = fs::remove_dir_all(out_dex_dir);
+    let merge_used = run_d8_dex(D8DexRequest {
+        inputs: &per_dex_files,
+        libs: &[],
+        classpath: &[],
+        out_dir: out_dex_dir,
+        min_sdk,
+        build_type,
+        intermediate: merge_intermediate,
+        toolchain,
+        cache_root: cas.root(),
+        use_daemon,
+    })?;
+    used_daemon |= merge_used;
+
+    let manifest = DexClassManifest {
+        bt_version: toolchain.build_tools_version.clone(),
+        min_sdk,
+        build_type: build_type.as_str().to_string(),
+        cp_hash: cp_hash.to_string(),
+        classes: current_hashes,
+    };
+    let _ = fs::write(&manifest_path, manifest.serialize());
+
+    let label = if is_inc {
+        let dtag = if used_daemon { ", daemon+ic" } else { ", ic" };
+        format!("d8 app ({}/{total} changed{dtag})", changed_inputs.len())
+    } else {
+        let dtag = if used_daemon { ", daemon" } else { "" };
+        format!("d8 app ({total} classes{dtag})")
+    };
+    Ok((used_daemon, label))
+}
+
+fn should_separate_lib_dex(build_type: BuildType, shrink: bool, min_sdk: u32) -> bool {
+    build_type == BuildType::Debug && !shrink && min_sdk >= 21
+}
+
+pub(crate) fn collect_external_deps(
+    modules: &[&ModuleConfig],
+    build_type: BuildType,
+) -> Vec<String> {
+    let mut ext_roots = Vec::new();
+    for m in modules {
+        for d in &m.external_deps {
+            if !ext_roots.contains(d) {
+                ext_roots.push(d.clone());
+            }
+        }
+        if build_type == BuildType::Debug {
+            for d in &m.debug_external_deps {
+                if !ext_roots.contains(d) {
+                    ext_roots.push(d.clone());
+                }
+            }
+        } else if build_type == BuildType::Release {
+            for d in &m.release_external_deps {
+                if !ext_roots.contains(d) {
+                    ext_roots.push(d.clone());
+                }
+            }
+        }
+    }
+    ext_roots
+}
+
+fn dex_file_sort_key(path: &Path) -> (u32, String) {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let num = if name == "classes.dex" {
+        1
+    } else if let Some(rest) = name
+        .strip_prefix("classes")
+        .and_then(|s| s.strip_suffix(".dex"))
+    {
+        rest.parse::<u32>().unwrap_or(u32::MAX)
+    } else {
+        u32::MAX
+    };
+    (num, name)
+}
+
+fn collect_sorted_dex_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    collect_files(dir, "dex", &mut files)?;
+    files.sort_by_key(|a| dex_file_sort_key(a));
+    Ok(files)
+}
+
+fn sequential_dex_name(index_one_based: usize) -> String {
+    if index_one_based == 1 {
+        "classes.dex".to_string()
+    } else {
+        format!("classes{index_one_based}.dex")
+    }
+}
+
+fn assemble_separate_dex_dir(
+    app_dex_files: &[PathBuf],
+    lib_dex_files: &[PathBuf],
+    out_dex_dir: &Path,
+) -> Result<usize, String> {
+    if out_dex_dir.exists() {
+        fs::remove_dir_all(out_dex_dir)
+            .map_err(|e| format!("failed to clear {}: {e}", out_dex_dir.display()))?;
+    }
+    fs::create_dir_all(out_dex_dir)
+        .map_err(|e| format!("failed to create {}: {e}", out_dex_dir.display()))?;
+    let mut idx = 1usize;
+    for src in app_dex_files.iter().chain(lib_dex_files.iter()) {
+        let dest = out_dex_dir.join(sequential_dex_name(idx));
+        if fs::hard_link(src, &dest).is_err() {
+            fs::copy(src, &dest).map_err(|e| {
+                format!(
+                    "failed to copy dex {} -> {}: {e}",
+                    src.display(),
+                    dest.display()
+                )
+            })?;
+        }
+        idx += 1;
+    }
+    Ok(idx - 1)
+}
+
+pub fn build_workspace_target(
+    ws: &WorkspaceConfig,
+    project_dir: &Path,
+    target_name: &str,
+    opts: BuildOptions<'_>,
+    toolchain: &Toolchain,
+    cas: &CasCache,
+    out_dir: &Path,
+) -> Result<BuildResult, String> {
+    let mut ui = LiveProgress::new();
+    let res = build_workspace_target_inner(
+        ws,
+        project_dir,
+        target_name,
+        opts,
+        toolchain,
+        cas,
+        out_dir,
+        &mut ui,
+    );
+    if res.is_err() {
+        ui.fail_active();
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_workspace_target_inner(
+    ws: &WorkspaceConfig,
+    project_dir: &Path,
+    target_name: &str,
+    opts: BuildOptions<'_>,
+    toolchain: &Toolchain,
+    cas: &CasCache,
+    out_dir: &Path,
+    ui: &mut LiveProgress,
+) -> Result<BuildResult, String> {
+    let total_start = Instant::now();
+    let mut stages = Vec::new();
+    let mut warnings = Vec::new();
+    let build_type = opts.build_type;
+
+    let expanded_ws = expand_workspace_plugins(ws, project_dir);
+    let ws = &expanded_ws;
+
+    validate_workspace_policies(ws)?;
+    let order = resolve_build_order(ws, target_name)?;
+    let by_name: HashMap<&str, &ModuleConfig> =
+        ws.modules.iter().map(|m| (m.name.as_str(), m)).collect();
+
+    let target_module = *by_name
+        .get(target_name)
+        .ok_or_else(|| format!("target module '{target_name}' not found"))?;
+    if target_module.kind != ModuleKind::App {
+        return Err(format!(
+            "module '{target_name}' is a library; specify an app module to build an APK/AAB"
+        ));
+    }
+
+    let bt_name = opts.build_type_name.unwrap_or_else(|| build_type.as_str());
+    let variant = resolve_variant(ws, target_module, bt_name, opts.flavor)?;
+    // Validate release signing (or --ks override) up front so missing keystores/env vars fail immediately.
+    let resolved_signing = resolve_signing_for_build(
+        build_type,
+        opts.signing_override,
+        ws.signing.as_ref(),
+        toolchain,
+        project_dir,
+    )?;
+    let variant_slug = match &variant.flavor_name {
+        Some(fl) => format!("{fl}-{}", variant.build_type_name),
+        None => variant.build_type_name.clone(),
+    };
+
+    let work_label = format!(
+        "{variant_slug}-{}-{}",
+        if opts.bundle { "aab" } else { "apk" },
+        if opts.shrink { "r8" } else { "d8" }
+    );
+    let build_lock_path = out_dir.join("work").join(format!(".{work_label}.lock"));
+    let _build_lock = crate::lock::FileLock::acquire(
+        &build_lock_path,
+        &format!("build :{target_name} ({work_label})"),
+        None,
+    )?;
+    let work_root = out_dir.join("work").join(&work_label);
+    if work_root.exists() {
+        fs::remove_dir_all(&work_root)
+            .map_err(|e| format!("failed to clear {}: {e}", work_root.display()))?;
+    }
+    fs::create_dir_all(&work_root)
+        .map_err(|e| format!("failed to create {}: {e}", work_root.display()))?;
+
+    let mut header_tags = vec![
+        toolchain.platform_name.clone(),
+        format!("bt {}", toolchain.build_tools_version),
+    ];
+    if !cas.is_enabled() {
+        header_tags.push("no-cache".to_string());
+    }
+    if opts.offline {
+        header_tags.push("offline".to_string());
+    }
+    if let Some(remote) = cas.remote_summary() {
+        header_tags.push(remote);
+    }
+    ui.header(&format!(
+        ":{}  {} · {} · {}  ({})",
+        target_module.name,
+        variant_slug,
+        if opts.bundle { "aab" } else { "apk" },
+        if opts.shrink { "r8" } else { "d8" },
+        header_tags.join(", ")
+    ));
+
+    // Pre-build lifecycle hooks (workspace hooks first, then modules in build order)
+    let mod_pre_count: usize = order
+        .iter()
+        .filter_map(|n| by_name.get(n.as_str()))
+        .map(|m| m.pre_build.len())
+        .sum();
+    let total_pre_hooks = ws.pre_build.len() + mod_pre_count;
+    if total_pre_hooks > 0 {
+        let t = Instant::now();
+        let label = format!("pre-build hooks ({total_pre_hooks})");
+        ui.start_stage(&label);
+        if !ws.pre_build.is_empty() {
+            run_build_hooks(
+                "pre_build",
+                &ws.pre_build,
+                project_dir,
+                out_dir,
+                &target_module.name,
+                &variant_slug,
+                build_type.as_str(),
+                &variant.application_id,
+                None,
+            )?;
+        }
+        for mod_name in &order {
+            let m = *by_name.get(mod_name.as_str()).expect("in order");
+            if !m.pre_build.is_empty() {
+                run_build_hooks(
+                    "pre_build",
+                    &m.pre_build,
+                    project_dir,
+                    out_dir,
+                    &m.name,
+                    &variant_slug,
+                    build_type.as_str(),
+                    &variant.application_id,
+                    None,
+                )?;
+            }
+        }
+        let dur = t.elapsed();
+        ui.finish_stage(&label, dur, false);
+        stages.push(StageReport {
+            label,
+            duration: dur,
+            cache_hit: false,
+        });
+    }
+
+    // Collect external Maven dependencies across all modules in the build order.
+    let ordered_modules: Vec<&ModuleConfig> = order
+        .iter()
+        .map(|name| *by_name.get(name.as_str()).expect("in order"))
+        .collect();
+    warnings.extend(check_library_compile_sdk_mismatch(
+        target_module,
+        &ordered_modules,
+    ));
+    for m in &ordered_modules {
+        if m.kind == ModuleKind::Library && m.view_binding && m.res_dir.is_dir() {
+            warnings.push(format!(
+                ":{}: view_binding = true on library modules is not separately linked; move layouts into :app or use findViewById in :{}",
+                m.name, m.name
+            ));
+        }
+    }
+    let ext_roots = collect_external_deps(&ordered_modules, build_type);
+    let mut excludes = Vec::new();
+    let mut repos = Vec::new();
+    for m in &ordered_modules {
+        for ex in &m.exclude {
+            if !excludes.contains(ex) {
+                excludes.push(ex.clone());
+            }
+        }
+        for r in &m.repos {
+            if !repos.contains(r) {
+                repos.push(r.clone());
+            }
+        }
+    }
+
+    let mut dep_jars: Vec<PathBuf> = Vec::new();
+    let mut dep_hashes: Vec<String> = Vec::new();
+    let mut known_jar_sha: HashMap<PathBuf, String> = HashMap::new();
+    let mut aar_manifests: Vec<(String, PathBuf)> = Vec::new();
+    let mut aar_res_entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut aar_proguard_files: Vec<PathBuf> = Vec::new();
+    let mut aar_assets_dirs: Vec<PathBuf> = Vec::new();
+    let mut aar_jni_dirs: Vec<PathBuf> = Vec::new();
+    let mut ksp_proguard_files: Vec<(String, PathBuf)> = Vec::new();
+    let mut ksp_res_extras: Vec<(String, PathBuf)> = Vec::new();
+    let mut aar_packages: BTreeSet<String> = BTreeSet::new();
+
+    if !ext_roots.is_empty() {
+        let t = Instant::now();
+        ui.start_stage("resolve dependencies");
+        let progress_sink = ui.detail_sink();
+        let lockfile = project_dir.join("rbuild.lock");
+        let resolved = resolve_dependencies_with_excludes(
+            &ext_roots,
+            &excludes,
+            &repos,
+            cas.root(),
+            &lockfile,
+            &toolchain.kotlinc_fingerprint,
+            opts.offline,
+            Some(&progress_sink),
+        )?;
+        let aar_count = resolved.iter().filter(|a| a.ext == "aar").count();
+        let jar_count = resolved.iter().filter(|a| a.ext == "jar").count();
+        let dur = t.elapsed();
+        let label = format!("resolve ({aar_count} aar, {jar_count} jar)");
+        ui.finish_stage(&label, dur, false);
+        stages.push(StageReport {
+            label,
+            duration: dur,
+            cache_hit: false,
+        });
+
+        let t_aar = Instant::now();
+        ui.start_stage(&format!("unpack AARs ({aar_count})"));
+        let aar_root = cas.root().join("aar-unpacked");
+        let aar_indices: Vec<usize> = resolved
+            .iter()
+            .enumerate()
+            .filter_map(|(i, art)| (art.ext == "aar").then_some(i))
+            .collect();
+        let mut unpacked_slots: Vec<Option<crate::aar::ExtractedAar>> =
+            (0..resolved.len()).map(|_| None).collect();
+        if !aar_indices.is_empty() {
+            let workers = cpu_worker_count(8).min(aar_indices.len());
+            let cursor = AtomicUsize::new(0);
+            let done_cnt = AtomicUsize::new(0);
+            let detail_sink = ui.detail_sink();
+            let results: Vec<Result<(usize, crate::aar::ExtractedAar), String>> =
+                thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
+                        let cursor = &cursor;
+                        let done_cnt = &done_cnt;
+                        let aar_indices = &aar_indices;
+                        let resolved = &resolved;
+                        let aar_root = &aar_root;
+                        let jar_bin = &toolchain.jar;
+                        let sink = &detail_sink;
+                        handles.push(s.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                                if pos >= aar_indices.len() {
+                                    break;
+                                }
+                                let idx = aar_indices[pos];
+                                let art = &resolved[idx];
+                                let unpack_dir = aar_root.join(&art.sha256[..16]);
+                                let extracted = extract_aar(&art.local_path, &unpack_dir, jar_bin)?;
+                                let n = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                                if aar_indices.len() >= 4 {
+                                    if let Ok(mut d) = sink.lock() {
+                                        *d = format!("{n}/{}: {}", aar_indices.len(), art.artifact);
+                                    }
+                                }
+                                local.push((idx, extracted));
+                            }
+                            Ok::<_, String>(local)
+                        }));
+                    }
+                    let mut combined = Vec::new();
+                    for h in handles {
+                        match h.join() {
+                            Ok(Ok(batch)) => {
+                                for pair in batch {
+                                    combined.push(Ok(pair));
+                                }
+                            }
+                            Ok(Err(e)) => combined.push(Err(e)),
+                            Err(_) => combined.push(Err("AAR unpack worker panicked".to_string())),
+                        }
+                    }
+                    combined
+                });
+            for res in results {
+                let (idx, extracted) = res?;
+                unpacked_slots[idx] = Some(extracted);
+            }
+        }
+        for (idx, art) in resolved.iter().enumerate() {
+            dep_hashes.push(format!(
+                "{}:{}:{}={}",
+                art.group, art.artifact, art.version, art.sha256
+            ));
+            if art.ext == "jar" {
+                known_jar_sha.insert(art.local_path.clone(), art.sha256.clone());
+                dep_jars.push(art.local_path.clone());
+            } else if let Some(extracted) = unpacked_slots[idx].take() {
+                dep_jars.extend(extracted.classes_jars);
+                if let Some(pg) = extracted.proguard_rules {
+                    aar_proguard_files.push(pg);
+                }
+                let pkg = extracted.package.unwrap_or_default();
+                if let Some(mf) = extracted.manifest {
+                    aar_manifests.push((pkg.clone(), mf));
+                }
+                if let Some(res_dir) = extracted.res_dir {
+                    if !pkg.is_empty()
+                        && (pkg != target_module.namespace || extracted.r_txt.is_some())
+                    {
+                        aar_packages.insert(pkg);
+                    }
+                    aar_res_entries.push((art.sha256.clone(), res_dir));
+                }
+                if let Some(assets_dir) = extracted.assets_dir {
+                    aar_assets_dirs.push(assets_dir);
+                }
+                if let Some(jni_dir) = extracted.jni_dir {
+                    aar_jni_dirs.push(jni_dir);
+                }
+            }
+        }
+        let dur_aar = t_aar.elapsed();
+        let label_aar = format!("unpack AARs ({aar_count})");
+        ui.finish_stage(&label_aar, dur_aar, false);
+        stages.push(StageReport {
+            label: label_aar,
+            duration: dur_aar,
+            cache_hit: false,
+        });
+    }
+
+    // Build shared library modules first.
+    let mut lib_class_dirs: HashMap<String, PathBuf> = HashMap::new();
+    let mut lib_hashes: HashMap<String, String> = HashMap::new();
+    let mut lib_abi_hashes: HashMap<String, String> = HashMap::new();
+    let mut extra_runtime_jars: Vec<PathBuf> = Vec::new();
+    let mut extra_runtime_hashes: Vec<String> = Vec::new();
+    let ext_cp: Vec<String> = dep_jars.iter().map(|p| p.display().to_string()).collect();
+
+    for mod_name in &order {
+        let module = *by_name.get(mod_name.as_str()).expect("in order");
+        if module.kind == ModuleKind::App {
+            continue;
+        }
+        let mod_work = work_root.join(&module.name);
+        let gen_dir = mod_work.join("gen");
+        let classes_dir = mod_work.join("classes");
+        fs::create_dir_all(&gen_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+        let bc_file =
+            generate_build_config_with_variant(module, build_type, Some(&variant), &gen_dir)?;
+        let resolved_plugs = resolve_module_compiler_plugins(
+            module,
+            project_dir,
+            toolchain,
+            cas,
+            &dep_jars,
+            opts.offline,
+        )?;
+        for rt in &resolved_plugs.runtime_jars {
+            if !extra_runtime_jars.contains(rt) {
+                extra_runtime_jars.push(rt.clone());
+                extra_runtime_hashes.push(sha256_file(rt)?);
+            }
+        }
+
+        let mut h = Sha256::new();
+        h.update(b"stage=lib-kotlinc-v3\0");
+        h.update(toolchain.kotlinc_fingerprint.as_bytes());
+        h.update(toolchain.platform_name.as_bytes());
+        h.update(module.effective_jvm_target().as_bytes());
+        h.update(build_type.as_str().as_bytes());
+        h.update(if module.compose {
+            b"compose=1"
+        } else {
+            b"compose=0"
+        });
+        h.update(if module.serialization {
+            b"serial=1"
+        } else {
+            b"serial=0"
+        });
+        h.update(if module.parcelize {
+            b"parcelize=1"
+        } else {
+            b"parcelize=0"
+        });
+        for pj in &resolved_plugs.plugin_jars {
+            hash_file_into(&mut h, &pj.to_string_lossy(), pj)?;
+        }
+        for rt in &resolved_plugs.runtime_jars {
+            hash_file_into(&mut h, &rt.to_string_lossy(), rt)?;
+        }
+        for pa in &resolved_plugs.plugin_args {
+            h.update(pa.as_bytes());
+            h.update(b"\0");
+        }
+        h.update(ksp_cache_tag(module).as_bytes());
+        hash_file_into(&mut h, "BuildConfig.kt", &bc_file)?;
+        hash_kt_sources(&mut h, module)?;
+        hash_dir_files(&mut h, "java", &module.java_dir, "java")?;
+        for dep in &module.deps {
+            if let Some(dh) = lib_abi_hashes.get(dep) {
+                h.update(dep.as_bytes());
+                h.update(dh.as_bytes());
+            }
+        }
+        for dh in &dep_hashes {
+            h.update(dh.as_bytes());
+        }
+        let key = h.finish_hex();
+
+        let ksp_res_key = format!("{key}-ksp-res");
+        let t = Instant::now();
+        ui.start_stage(&format!("kotlinc :{}", module.name));
+        let hit = cas.restore_dir(&key, &classes_dir)?;
+        let mut used_daemon = false;
+        let mut used_ic = false;
+        let mut compiled_summary: Option<String> = None;
+        if hit {
+            if !module.ksp_deps.is_empty() {
+                let ksp_res_dir = mod_work.join("ksp-res");
+                if cas.restore_dir(&ksp_res_key, &ksp_res_dir)? {
+                    collect_ksp_resources(
+                        &ksp_res_dir,
+                        &mut ksp_proguard_files,
+                        &mut ksp_res_extras,
+                    )?;
+                }
+            }
+        } else {
+            fs::create_dir_all(&classes_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+            let mut ksp_kt_sources = Vec::new();
+            let mut ksp_java_sources = Vec::new();
+            let mut java_roots = Vec::new();
+            let mut ksp_classes_dir: Option<PathBuf> = None;
+            if module.java_dir.is_dir() {
+                java_roots.push(module.java_dir.clone());
+            }
+            if !module.ksp_deps.is_empty() {
+                let mut ksp_cp = vec![
+                    toolchain.android_jar.clone(),
+                    toolchain.kotlin_stdlib.clone(),
+                ];
+                ksp_cp.extend(dep_jars.iter().cloned());
+                ksp_cp.extend(resolved_plugs.runtime_jars.iter().cloned());
+                for dep in &module.deps {
+                    if let Some(dir) = lib_class_dirs.get(dep) {
+                        ksp_cp.push(dir.clone());
+                    }
+                }
+                let ksp_out = run_ksp2(KspRequest {
+                    module,
+                    project_dir,
+                    gen_source_roots: std::slice::from_ref(&gen_dir),
+                    java_source_roots: &java_roots,
+                    classpath: &ksp_cp,
+                    out_base_dir: &mod_work.join("ksp"),
+                    cache_root: cas.root(),
+                    toolchain,
+                    offline: opts.offline,
+                })?;
+                collect_files(&ksp_out.kotlin_dir, "kt", &mut ksp_kt_sources)?;
+                collect_files(&ksp_out.java_dir, "java", &mut ksp_java_sources)?;
+                if ksp_out.classes_dir.is_dir() {
+                    ksp_classes_dir = Some(ksp_out.classes_dir.clone());
+                }
+                if ksp_out.resources_dir.is_dir() {
+                    cas.store_dir(&ksp_res_key, &ksp_out.resources_dir)?;
+                    collect_ksp_resources(
+                        &ksp_out.resources_dir,
+                        &mut ksp_proguard_files,
+                        &mut ksp_res_extras,
+                    )?;
+                }
+                if ksp_out.java_dir.is_dir() {
+                    java_roots.push(ksp_out.java_dir);
+                }
+            }
+
+            let mut kt_sources = vec![bc_file];
+            collect_kt_sources(module, &mut kt_sources)?;
+            kt_sources.extend(ksp_kt_sources);
+            let mut java_sources = Vec::new();
+            collect_files(&module.java_dir, "java", &mut java_sources)?;
+            java_sources.extend(ksp_java_sources);
+
+            let mut cp_parts = vec![
+                toolchain.android_jar.display().to_string(),
+                toolchain.kotlin_stdlib.display().to_string(),
+            ];
+            cp_parts.extend(ext_cp.iter().cloned());
+            for rt in &resolved_plugs.runtime_jars {
+                cp_parts.push(rt.display().to_string());
+            }
+            for dep in &module.deps {
+                if let Some(dir) = lib_class_dirs.get(dep) {
+                    cp_parts.push(dir.display().to_string());
+                }
+            }
+            let mut flags = vec![
+                "-jvm-target".to_string(),
+                module.effective_jvm_target(),
+                "-no-stdlib".to_string(),
+                "-module-name".to_string(),
+                module.name.clone(),
+                "-Xuse-fast-jar-file-system".to_string(),
+                "-classpath".to_string(),
+                cp_parts.join(":"),
+            ];
+            if !java_roots.is_empty() {
+                let joined_j: Vec<String> =
+                    java_roots.iter().map(|p| p.display().to_string()).collect();
+                flags.push(format!("-Xjava-source-roots={}", joined_j.join(",")));
+            }
+            build_compose_args(&mut flags, module, toolchain, build_type, None)?;
+            build_serialization_args(&mut flags, module, toolchain)?;
+            append_resolved_plugin_args(&mut flags, &resolved_plugs);
+
+            let mut cp_h = Sha256::new();
+            cp_h.update(toolchain.kotlinc_fingerprint.as_bytes());
+            cp_h.update(toolchain.platform_name.as_bytes());
+            for rt in &resolved_plugs.runtime_jars {
+                hash_file_into(&mut cp_h, &rt.to_string_lossy(), rt)?;
+            }
+            for dep in &module.deps {
+                if let Some(dh) = lib_abi_hashes.get(dep) {
+                    cp_h.update(dep.as_bytes());
+                    cp_h.update(dh.as_bytes());
+                }
+            }
+            for dh in &dep_hashes {
+                cp_h.update(dh.as_bytes());
+            }
+            let cp_hash = cp_h.finish_hex();
+
+            let mut fl_h = Sha256::new();
+            fl_h.update(build_type.as_str().as_bytes());
+            fl_h.update(ksp_cache_tag(module).as_bytes());
+            for f in &flags {
+                fl_h.update(f.as_bytes());
+                fl_h.update(b"\0");
+            }
+            for js in &java_sources {
+                hash_file_into(&mut fl_h, &js.to_string_lossy(), js)?;
+            }
+            let flags_hash = fl_h.finish_hex();
+
+            let target_id = sha256_bytes(
+                format!(
+                    "ic-v1|{}|lib|{}|{}",
+                    variant_slug, module.name, toolchain.kotlinc_fingerprint
+                )
+                .as_bytes(),
+            )[..16]
+                .to_string();
+
+            let kt_detail = ui.detail_sink();
+            if let Ok(mut d) = kt_detail.lock() {
+                *d = format!("{} files", kt_sources.len());
+            }
+            let kt_info = run_kotlinc_maybe_ic(
+                &format!("kotlinc :{}", module.name),
+                &target_id,
+                project_dir,
+                &classes_dir,
+                &kt_sources,
+                &flags,
+                &cp_hash,
+                &flags_hash,
+                toolchain,
+                cas,
+                opts.use_daemon,
+                true,
+                Some(out_dir),
+                &mut warnings,
+            )?;
+            used_daemon = kt_info.used_daemon;
+            used_ic = kt_info.used_ic;
+            compiled_summary = kt_info.compiled_summary;
+            if let Some(ref kc) = ksp_classes_dir {
+                copy_dir_recursive(kc, &classes_dir)?;
+            }
+            if !java_sources.is_empty() {
+                cp_parts.push(classes_dir.display().to_string());
+                let argfile = mod_work.join("javac-lib.args");
+                let lines: Vec<String> = java_sources
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                fs::write(&argfile, lines.join("\n"))
+                    .map_err(|e| format!("failed to write javac argfile: {e}"))?;
+                let mut cmd = Command::new(&toolchain.javac);
+                cmd.arg("--release")
+                    .arg(module.effective_jvm_target())
+                    .arg("-classpath")
+                    .arg(cp_parts.join(":"))
+                    .arg("-d")
+                    .arg(&classes_dir)
+                    .arg(format!("@{}", argfile.display()));
+                run_cmd_logged(&format!("javac :{}", module.name), &mut cmd, Some(out_dir))?;
+            }
+            cas.store_dir(&key, &classes_dir)?;
+        }
+        let dur = t.elapsed();
+        let label = format_kt_stage_label(
+            &module.name,
+            module.compose,
+            module.serialization,
+            &resolved_plugs.tags,
+            used_daemon,
+            used_ic,
+            compiled_summary.as_deref(),
+        );
+        ui.finish_stage(&label, dur, hit);
+        stages.push(StageReport {
+            label,
+            duration: dur,
+            cache_hit: hit,
+        });
+        let own_abi = class_abi::hash_classes_dir_abi(&classes_dir)?;
+        let mut abi_h = Sha256::new();
+        abi_h.update(b"lib-abi-v1\0");
+        abi_h.update(own_abi.as_bytes());
+        for dep in &module.deps {
+            if let Some(dah) = lib_abi_hashes.get(dep) {
+                abi_h.update(b"\0");
+                abi_h.update(dep.as_bytes());
+                abi_h.update(b"=");
+                abi_h.update(dah.as_bytes());
+            }
+        }
+        lib_hashes.insert(module.name.clone(), key);
+        lib_abi_hashes.insert(module.name.clone(), abi_h.finish_hex());
+        lib_class_dirs.insert(module.name.clone(), classes_dir);
+    }
+
+    let app_work = work_root.join(&target_module.name);
+    let merged_manifest = app_work.join("AndroidManifest.xml");
+    let compiled_res = app_work.join("res-flat");
+    let link_dir = app_work.join("link");
+    let gen_dir = app_work.join("gen");
+    let r_classes = app_work.join("r-classes");
+    let kt_classes = app_work.join("kt-classes");
+    let mut dex_dir = app_work.join("dex");
+
+    // Stage: Merge manifests + validate Wear/Phone rules
+    {
+        let t = Instant::now();
+        let label = format!("manifest merge :{}", target_module.name);
+        ui.start_stage(&label);
+        let aar_refs: Vec<(String, &Path)> = aar_manifests
+            .iter()
+            .map(|(pkg, p)| (pkg.clone(), p.as_path()))
+            .collect();
+        merge_manifests_with_variant(
+            &target_module.manifest,
+            &target_module.namespace,
+            &variant.application_id,
+            &variant.manifest_placeholders,
+            &aar_refs,
+            &merged_manifest,
+        )?;
+        let w = validate_manifest(
+            &merged_manifest,
+            &target_module.namespace,
+            target_module.target,
+        )?;
+        warnings.extend(w);
+        let dur = t.elapsed();
+        ui.finish_stage(&label, dur, false);
+        stages.push(StageReport {
+            label,
+            duration: dur,
+            cache_hit: false,
+        });
+    }
+
+    // Stage: Compile AAR resources (each AAR cached individually by its SHA-256!)
+    let mut aar_flat_files: Vec<PathBuf> = Vec::new();
+    let mut aar_res_keys: Vec<String> = Vec::new();
+    if !aar_res_entries.is_empty() {
+        let t = Instant::now();
+        let label = format!("aapt2 compile AARs ({})", aar_res_entries.len());
+        ui.start_stage(&label);
+        let aar_flat_root = app_work.join("aar-res-flat");
+        let total_aar_res = aar_res_entries.len();
+        let mut misses: Vec<(usize, String, PathBuf, PathBuf)> = Vec::new();
+        let mut keys_by_idx: Vec<String> = Vec::with_capacity(total_aar_res);
+        let mut dests_by_idx: Vec<PathBuf> = Vec::with_capacity(total_aar_res);
+        for (idx, (sha, res_dir)) in aar_res_entries.iter().enumerate() {
+            let mut h = Sha256::new();
+            h.update(b"stage=aar-aapt2-compile\0");
+            h.update(toolchain.build_tools_version.as_bytes());
+            h.update(sha.as_bytes());
+            let key = h.finish_hex();
+            let dest = aar_flat_root.join(&sha[..16]);
+            let hit = cas.restore_dir(&key, &dest)?;
+            if !hit {
+                misses.push((idx, key.clone(), res_dir.clone(), dest.clone()));
+            }
+            keys_by_idx.push(key);
+            dests_by_idx.push(dest);
+        }
+        let all_hits = misses.is_empty();
+        if !misses.is_empty() {
+            let workers = cpu_worker_count(8).min(misses.len());
+            let cursor = AtomicUsize::new(0);
+            let done_cnt = AtomicUsize::new(0);
+            let detail_sink = ui.detail_sink();
+            let miss_total = misses.len();
+            let results: Vec<Result<(), String>> = thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let cursor = &cursor;
+                    let done_cnt = &done_cnt;
+                    let misses = &misses;
+                    let aapt2 = &toolchain.aapt2;
+                    let sink = &detail_sink;
+                    handles.push(s.spawn(move || {
+                        loop {
+                            let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                            if pos >= misses.len() {
+                                break;
+                            }
+                            let (_, key, res_dir, dest) = &misses[pos];
+                            fs::create_dir_all(dest).map_err(|e| format!("mkdir failed: {e}"))?;
+                            let mut cmd = Command::new(aapt2);
+                            cmd.arg("compile")
+                                .arg("--dir")
+                                .arg(res_dir)
+                                .arg("-o")
+                                .arg(dest);
+                            run_cmd_logged("aapt2 compile AAR", &mut cmd, Some(out_dir))?;
+                            cas.store_dir(key, dest)?;
+                            let n = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                            if miss_total >= 4 {
+                                if let Ok(mut d) = sink.lock() {
+                                    *d = format!("{n}/{miss_total} compiled");
+                                }
+                            }
+                        }
+                        Ok::<_, String>(())
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| Err("aapt2 compile worker panicked".to_string()))
+                    })
+                    .collect()
+            });
+            for r in results {
+                r?;
+            }
+        }
+        for (idx, dest) in dests_by_idx.iter().enumerate() {
+            collect_files(dest, "flat", &mut aar_flat_files)?;
+            aar_res_keys.push(keys_by_idx[idx].clone());
+        }
+        let dur = t.elapsed();
+        ui.finish_stage(&label, dur, all_hits);
+        stages.push(StageReport {
+            label,
+            duration: dur,
+            cache_hit: all_hits,
+        });
+    }
+
+    // Stage: aapt2 compile app resources (cached)
+    let mut app_flat_files = Vec::new();
+    if target_module.res_dir.is_dir() {
+        let mut h = Sha256::new();
+        h.update(b"stage=aapt2-compile\0");
+        h.update(toolchain.build_tools_version.as_bytes());
+        hash_dir_files(&mut h, "res", &target_module.res_dir, "")?;
+        let key = h.finish_hex();
+
+        let t = Instant::now();
+        let label = format!("aapt2 compile :{}", target_module.name);
+        ui.start_stage(&label);
+        let hit = cas.restore_dir(&key, &compiled_res)?;
+        if !hit {
+            fs::create_dir_all(&compiled_res).map_err(|e| format!("mkdir failed: {e}"))?;
+            let mut cmd = Command::new(&toolchain.aapt2);
+            cmd.arg("compile")
+                .arg("--dir")
+                .arg(&target_module.res_dir)
+                .arg("-o")
+                .arg(&compiled_res);
+            run_cmd_logged("aapt2 compile", &mut cmd, Some(out_dir))?;
+            cas.store_dir(&key, &compiled_res)?;
+        }
+        collect_files(&compiled_res, "flat", &mut app_flat_files)?;
+        let dur = t.elapsed();
+        ui.finish_stage(&label, dur, hit);
+        stages.push(StageReport {
+            label,
+            duration: dur,
+            cache_hit: hit,
+        });
+    }
+
+    // Stage: google-services.json -> values/google_services.xml -> compiled .flat (cached)
+    if let Some(gs_json) = resolve_google_services_json(target_module, project_dir) {
+        if !gs_json.is_file() {
+            return Err(format!(
+                "module '{}' enables google_services, but {} was not found",
+                target_module.name,
+                gs_json.display()
+            ));
+        }
+        let gs_xml = generate_google_services_xml(&gs_json, &variant.application_id)?;
+        let mut h = Sha256::new();
+        h.update(b"stage=google-services-v1\0");
+        h.update(toolchain.build_tools_version.as_bytes());
+        h.update(gs_xml.as_bytes());
+        let gs_key = h.finish_hex();
+
+        let gs_flat_dir = app_work.join("gs-res-flat");
+        let t = Instant::now();
+        let label = format!("google-services :{}", target_module.name);
+        ui.start_stage(&label);
+        let hit = cas.restore_dir(&gs_key, &gs_flat_dir)?;
+        if !hit {
+            let gs_res_values = app_work.join("gs-res").join("values");
+            fs::create_dir_all(&gs_res_values).map_err(|e| format!("mkdir failed: {e}"))?;
+            fs::write(gs_res_values.join("google_services.xml"), &gs_xml)
+                .map_err(|e| format!("failed to write google_services.xml: {e}"))?;
+            fs::create_dir_all(&gs_flat_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+            let mut cmd = Command::new(&toolchain.aapt2);
+            cmd.arg("compile")
+                .arg("--dir")
+                .arg(app_work.join("gs-res"))
+                .arg("-o")
+                .arg(&gs_flat_dir);
+            run_cmd_logged("aapt2 compile google-services", &mut cmd, Some(out_dir))?;
+            cas.store_dir(&gs_key, &gs_flat_dir)?;
+        }
+        collect_files(&gs_flat_dir, "flat", &mut app_flat_files)?;
+        let dur = t.elapsed();
+        ui.finish_stage(&label, dur, hit);
+        stages.push(StageReport {
+            label,
+            duration: dur,
+            cache_hit: hit,
+        });
+    }
+
+    // Stage: aapt2 link (binary APK or --proto-format for AAB, plus --proguard keep rules)
+    let base_apk = link_dir.join("base.apk");
+    let link_gen = link_dir.join("gen");
+    let aapt_pg_rules = link_dir.join("aapt_rules.pro");
+    {
+        let mut h = Sha256::new();
+        h.update(b"stage=aapt2-link-v3\0");
+        h.update(if opts.bundle { b"proto=1" } else { b"proto=0" });
+        h.update(toolchain.build_tools_version.as_bytes());
+        h.update(toolchain.platform_name.as_bytes());
+        h.update(&variant.min_sdk.to_le_bytes());
+        h.update(&variant.target_sdk.to_le_bytes());
+        h.update(&target_module.version_code.to_le_bytes());
+        h.update(variant.version_name.as_bytes());
+        h.update(variant.application_id.as_bytes());
+        hash_file_into(&mut h, "AndroidManifest.xml", &merged_manifest)?;
+        for flat in &app_flat_files {
+            let rel = flat
+                .strip_prefix(&compiled_res)
+                .or_else(|_| flat.strip_prefix(&app_work))
+                .unwrap_or(flat);
+            hash_file_into(&mut h, &rel.to_string_lossy(), flat)?;
+        }
+        for k in &aar_res_keys {
+            h.update(k.as_bytes());
+        }
+        for p in &aar_packages {
+            h.update(p.as_bytes());
+        }
+        let key = h.finish_hex();
+
+        let t = Instant::now();
+        let label = format!("aapt2 link{}", if opts.bundle { " (--proto)" } else { "" });
+        ui.start_stage(&label);
+        let hit = cas.restore_dir(&key, &link_dir)?;
+        if !hit {
+            fs::create_dir_all(&link_gen).map_err(|e| format!("mkdir failed: {e}"))?;
+            let mut cmd = Command::new(&toolchain.aapt2);
+            cmd.arg("link")
+                .arg("-o")
+                .arg(&base_apk)
+                .arg("-I")
+                .arg(&toolchain.android_jar)
+                .arg("--manifest")
+                .arg(&merged_manifest)
+                .arg("--java")
+                .arg(&link_gen)
+                .arg("--proguard")
+                .arg(&aapt_pg_rules)
+                .arg("--min-sdk-version")
+                .arg(variant.min_sdk.to_string())
+                .arg("--target-sdk-version")
+                .arg(variant.target_sdk.to_string())
+                .arg("--version-code")
+                .arg(target_module.version_code.to_string())
+                .arg("--version-name")
+                .arg(&variant.version_name)
+                .arg("--auto-add-overlay");
+            if variant.application_id != target_module.namespace {
+                cmd.arg("--rename-manifest-package")
+                    .arg(&variant.application_id);
+            }
+            if opts.bundle {
+                cmd.arg("--proto-format");
+            }
+            if !aar_packages.is_empty() {
+                let extra: Vec<&str> = aar_packages.iter().map(|s| s.as_str()).collect();
+                cmd.arg("--extra-packages").arg(extra.join(":"));
+            }
+            if !aar_flat_files.is_empty() || !app_flat_files.is_empty() {
+                // Pass AAR resources via -R overlay flags first so newer libraries (e.g. media3-session)
+                // can override older transitive ones (e.g. androidx.media), and app resources last.
+                for p in aar_flat_files.iter().chain(app_flat_files.iter()) {
+                    cmd.arg("-R").arg(p);
+                }
+            }
+            run_cmd_logged("aapt2 link", &mut cmd, Some(out_dir))?;
+            cas.store_dir(&key, &link_dir)?;
+        }
+        let dur = t.elapsed();
+        ui.finish_stage(&label, dur, hit);
+        stages.push(StageReport {
+            label,
+            duration: dur,
+            cache_hit: hit,
+        });
+    }
+
+    // Stage: javac R.java (app + AAR packages, cached)
+    let mut r_java_files = Vec::new();
+    collect_files(&link_gen, "java", &mut r_java_files)?;
+    if !r_java_files.is_empty() {
+        let mut h = Sha256::new();
+        h.update(b"stage=javac-r\0");
+        h.update(toolchain.platform_name.as_bytes());
+        for jf in &r_java_files {
+            let rel = jf.strip_prefix(&link_gen).unwrap_or(jf);
+            hash_file_into(&mut h, &rel.to_string_lossy(), jf)?;
+        }
+        let key = h.finish_hex();
+
+        let t = Instant::now();
+        let label = format!("javac R ({} files)", r_java_files.len());
+        ui.start_stage(&label);
+        let hit = cas.restore_dir(&key, &r_classes)?;
+        if !hit {
+            fs::create_dir_all(&r_classes).map_err(|e| format!("mkdir failed: {e}"))?;
+            let argfile = app_work.join("javac-r.args");
+            let lines: Vec<String> = r_java_files
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            fs::write(&argfile, lines.join("\n"))
+                .map_err(|e| format!("failed to write javac argfile: {e}"))?;
+            let mut cmd = Command::new(&toolchain.javac);
+            cmd.arg("--release")
+                .arg(target_module.effective_jvm_target())
+                .arg("-classpath")
+                .arg(&toolchain.android_jar)
+                .arg("-d")
+                .arg(&r_classes)
+                .arg(format!("@{}", argfile.display()));
+            run_cmd_logged("javac R.java", &mut cmd, Some(out_dir))?;
+            cas.store_dir(&key, &r_classes)?;
+        }
+        let dur = t.elapsed();
+        ui.finish_stage(&label, dur, hit);
+        stages.push(StageReport {
+            label,
+            duration: dur,
+            cache_hit: hit,
+        });
+    }
+
+    // Stage: BuildConfig.kt codegen
+    let bc_file =
+        generate_build_config_with_variant(target_module, build_type, Some(&variant), &gen_dir)?;
+
+    // Stage: Pure-Rust View Binding codegen (res/layout*/*.xml -> <namespace>.databinding.*Binding.java)
+    let vb_gen_dir: Option<PathBuf> = if target_module.view_binding {
+        let vb_dir = app_work.join("view-binding");
+        let has_androidx_vb = classpath_has_androidx_viewbinding(&dep_jars);
+        let mut h = Sha256::new();
+        h.update(b"stage=view-binding-v1\0");
+        h.update(target_module.namespace.as_bytes());
+        h.update(if has_androidx_vb {
+            b"vb-if=1"
+        } else {
+            b"vb-if=0"
+        });
+        if target_module.res_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&target_module.res_dir) {
+                let mut layout_dirs: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_dir()
+                            && p.file_name()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|n| n == "layout" || n.starts_with("layout-"))
+                    })
+                    .collect();
+                layout_dirs.sort();
+                for ldir in layout_dirs {
+                    let tag = ldir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("layout");
+                    hash_dir_files(&mut h, tag, &ldir, "xml")?;
+                }
+            }
+        }
+        let key = h.finish_hex();
+
+        let t_vb = Instant::now();
+        ui.start_stage(&format!("view-binding :{}", target_module.name));
+        let hit = cas.restore_dir(&key, &vb_dir)?;
+        let generated_cnt = if !hit {
+            let rep = generate_view_bindings(
+                &target_module.res_dir,
+                &target_module.namespace,
+                &vb_dir,
+                has_androidx_vb,
+            )?;
+            cas.store_dir(&key, &vb_dir)?;
+            rep.classes_generated
+        } else {
+            let mut existing = Vec::new();
+            collect_files(&vb_dir, "java", &mut existing)?;
+            existing.len()
+        };
+        let dur = t_vb.elapsed();
+        let label = format!(
+            "view-binding :{} ({} class{})",
+            target_module.name,
+            generated_cnt,
+            if generated_cnt == 1 { "" } else { "es" }
+        );
+        ui.finish_stage(&label, dur, hit);
+        stages.push(StageReport {
+            label,
+            duration: dur,
+            cache_hit: hit,
+        });
+        (generated_cnt > 0).then_some(vb_dir)
+    } else {
+        None
+    };
+
+    // Stage: app kotlinc (+ Compose / Serialization / Parcelize / generic -Xplugin + KSP2 + mixed Java, cached)
+    {
+        let resolved_plugs = resolve_module_compiler_plugins(
+            target_module,
+            project_dir,
+            toolchain,
+            cas,
+            &dep_jars,
+            opts.offline,
+        )?;
+        for rt in &resolved_plugs.runtime_jars {
+            if !extra_runtime_jars.contains(rt) {
+                extra_runtime_jars.push(rt.clone());
+                extra_runtime_hashes.push(sha256_file(rt)?);
+            }
+        }
+
+        let mut h = Sha256::new();
+        h.update(b"stage=app-kotlinc-v3\0");
+        h.update(toolchain.kotlinc_fingerprint.as_bytes());
+        h.update(toolchain.platform_name.as_bytes());
+        h.update(target_module.effective_jvm_target().as_bytes());
+        h.update(build_type.as_str().as_bytes());
+        h.update(if target_module.compose {
+            b"compose=1"
+        } else {
+            b"compose=0"
+        });
+        h.update(if target_module.serialization {
+            b"serial=1"
+        } else {
+            b"serial=0"
+        });
+        h.update(if target_module.parcelize {
+            b"parcelize=1"
+        } else {
+            b"parcelize=0"
+        });
+        h.update(if target_module.view_binding {
+            b"view_binding=1"
+        } else {
+            b"view_binding=0"
+        });
+        for pj in &resolved_plugs.plugin_jars {
+            hash_file_into(&mut h, &pj.to_string_lossy(), pj)?;
+        }
+        for rt in &resolved_plugs.runtime_jars {
+            hash_file_into(&mut h, &rt.to_string_lossy(), rt)?;
+        }
+        for pa in &resolved_plugs.plugin_args {
+            h.update(pa.as_bytes());
+            h.update(b"\0");
+        }
+        h.update(ksp_cache_tag(target_module).as_bytes());
+        hash_file_into(&mut h, "BuildConfig.kt", &bc_file)?;
+        hash_kt_sources(&mut h, target_module)?;
+        hash_dir_files(&mut h, "java", &target_module.java_dir, "java")?;
+        if let Some(ref vb) = vb_gen_dir {
+            hash_dir_files(&mut h, "vb", vb, "java")?;
+        }
+        hash_dir_files(&mut h, "r", &r_classes, "class")?;
+        for dep in &target_module.deps {
+            if let Some(dh) = lib_abi_hashes.get(dep) {
+                h.update(dep.as_bytes());
+                h.update(dh.as_bytes());
+            }
+        }
+        for dh in &dep_hashes {
+            h.update(dh.as_bytes());
+        }
+        let key = h.finish_hex();
+
+        let ksp_res_key = format!("{key}-ksp-res");
+        let t = Instant::now();
+        ui.start_stage(&format!("kotlinc :{}", target_module.name));
+        // Force a fresh kotlinc run when --compose-reports is requested so reports/metrics are emitted on disk.
+        let want_reports = opts.compose_reports_dir.is_some() && target_module.compose;
+        let hit = if want_reports {
+            false
+        } else {
+            cas.restore_dir(&key, &kt_classes)?
+        };
+        let mut used_daemon = false;
+        let mut used_ic = false;
+        let mut compiled_summary: Option<String> = None;
+        if hit {
+            if !target_module.ksp_deps.is_empty() {
+                let ksp_res_dir = app_work.join("ksp-res");
+                if cas.restore_dir(&ksp_res_key, &ksp_res_dir)? {
+                    collect_ksp_resources(
+                        &ksp_res_dir,
+                        &mut ksp_proguard_files,
+                        &mut ksp_res_extras,
+                    )?;
+                }
+            }
+        } else {
+            fs::create_dir_all(&kt_classes).map_err(|e| format!("mkdir failed: {e}"))?;
+            let mut ksp_kt_sources = Vec::new();
+            let mut ksp_java_sources = Vec::new();
+            let mut java_roots = Vec::new();
+            let mut ksp_classes_dir: Option<PathBuf> = None;
+            if target_module.java_dir.is_dir() {
+                java_roots.push(target_module.java_dir.clone());
+            }
+            if let Some(ref vb) = vb_gen_dir {
+                java_roots.push(vb.clone());
+            }
+            if !target_module.ksp_deps.is_empty() {
+                let mut ksp_cp = vec![
+                    toolchain.android_jar.clone(),
+                    toolchain.kotlin_stdlib.clone(),
+                    r_classes.clone(),
+                ];
+                ksp_cp.extend(dep_jars.iter().cloned());
+                ksp_cp.extend(resolved_plugs.runtime_jars.iter().cloned());
+                for dep in &order {
+                    if let Some(dir) = lib_class_dirs.get(dep) {
+                        ksp_cp.push(dir.clone());
+                    }
+                }
+                let ksp_out = run_ksp2(KspRequest {
+                    module: target_module,
+                    project_dir,
+                    gen_source_roots: std::slice::from_ref(&gen_dir),
+                    java_source_roots: &java_roots,
+                    classpath: &ksp_cp,
+                    out_base_dir: &app_work.join("ksp"),
+                    cache_root: cas.root(),
+                    toolchain,
+                    offline: opts.offline,
+                })?;
+                collect_files(&ksp_out.kotlin_dir, "kt", &mut ksp_kt_sources)?;
+                collect_files(&ksp_out.java_dir, "java", &mut ksp_java_sources)?;
+                if ksp_out.classes_dir.is_dir() {
+                    ksp_classes_dir = Some(ksp_out.classes_dir.clone());
+                }
+                if ksp_out.resources_dir.is_dir() {
+                    cas.store_dir(&ksp_res_key, &ksp_out.resources_dir)?;
+                    collect_ksp_resources(
+                        &ksp_out.resources_dir,
+                        &mut ksp_proguard_files,
+                        &mut ksp_res_extras,
+                    )?;
+                }
+                if ksp_out.java_dir.is_dir() {
+                    java_roots.push(ksp_out.java_dir);
+                }
+            }
+
+            let mut kt_sources = vec![bc_file];
+            collect_kt_sources(target_module, &mut kt_sources)?;
+            kt_sources.extend(ksp_kt_sources);
+            let mut java_sources = Vec::new();
+            collect_files(&target_module.java_dir, "java", &mut java_sources)?;
+            if let Some(ref vb) = vb_gen_dir {
+                collect_files(vb, "java", &mut java_sources)?;
+            }
+            java_sources.extend(ksp_java_sources);
+
+            let mut cp_parts = vec![
+                toolchain.android_jar.display().to_string(),
+                toolchain.kotlin_stdlib.display().to_string(),
+                r_classes.display().to_string(),
+            ];
+            cp_parts.extend(ext_cp.iter().cloned());
+            for rt in &resolved_plugs.runtime_jars {
+                cp_parts.push(rt.display().to_string());
+            }
+            for dep in &order {
+                if let Some(dir) = lib_class_dirs.get(dep) {
+                    cp_parts.push(dir.display().to_string());
+                }
+            }
+            let mut flags = vec![
+                "-jvm-target".to_string(),
+                target_module.effective_jvm_target(),
+                "-no-stdlib".to_string(),
+                "-module-name".to_string(),
+                target_module.name.clone(),
+                "-Xuse-fast-jar-file-system".to_string(),
+                "-classpath".to_string(),
+                cp_parts.join(":"),
+            ];
+            if !java_roots.is_empty() {
+                let joined_j: Vec<String> =
+                    java_roots.iter().map(|p| p.display().to_string()).collect();
+                flags.push(format!("-Xjava-source-roots={}", joined_j.join(",")));
+            }
+            let mod_reports_dir = opts
+                .compose_reports_dir
+                .map(|d| d.join(&target_module.name));
+            build_compose_args(
+                &mut flags,
+                target_module,
+                toolchain,
+                build_type,
+                mod_reports_dir.as_deref(),
+            )?;
+            build_serialization_args(&mut flags, target_module, toolchain)?;
+            append_resolved_plugin_args(&mut flags, &resolved_plugs);
+
+            let mut cp_h = Sha256::new();
+            cp_h.update(toolchain.kotlinc_fingerprint.as_bytes());
+            cp_h.update(toolchain.platform_name.as_bytes());
+            hash_dir_files(&mut cp_h, "r", &r_classes, "class")?;
+            for rt in &resolved_plugs.runtime_jars {
+                hash_file_into(&mut cp_h, &rt.to_string_lossy(), rt)?;
+            }
+            for dep in &target_module.deps {
+                if let Some(dh) = lib_abi_hashes.get(dep) {
+                    cp_h.update(dep.as_bytes());
+                    cp_h.update(dh.as_bytes());
+                }
+            }
+            for dh in &dep_hashes {
+                cp_h.update(dh.as_bytes());
+            }
+            let cp_hash = cp_h.finish_hex();
+
+            let mut fl_h = Sha256::new();
+            fl_h.update(build_type.as_str().as_bytes());
+            fl_h.update(ksp_cache_tag(target_module).as_bytes());
+            for f in &flags {
+                fl_h.update(f.as_bytes());
+                fl_h.update(b"\0");
+            }
+            for js in &java_sources {
+                hash_file_into(&mut fl_h, &js.to_string_lossy(), js)?;
+            }
+            let flags_hash = fl_h.finish_hex();
+
+            let target_id = sha256_bytes(
+                format!(
+                    "ic-v1|{}|app|{}|{}",
+                    variant_slug, target_module.name, toolchain.kotlinc_fingerprint
+                )
+                .as_bytes(),
+            )[..16]
+                .to_string();
+
+            let kt_detail = ui.detail_sink();
+            if let Ok(mut d) = kt_detail.lock() {
+                *d = format!("{} files", kt_sources.len());
+            }
+            let kt_info = run_kotlinc_maybe_ic(
+                &format!("kotlinc :{}", target_module.name),
+                &target_id,
+                project_dir,
+                &kt_classes,
+                &kt_sources,
+                &flags,
+                &cp_hash,
+                &flags_hash,
+                toolchain,
+                cas,
+                opts.use_daemon,
+                !want_reports,
+                Some(out_dir),
+                &mut warnings,
+            )?;
+            used_daemon = kt_info.used_daemon;
+            used_ic = kt_info.used_ic;
+            compiled_summary = kt_info.compiled_summary;
+            if let Some(ref kc) = ksp_classes_dir {
+                copy_dir_recursive(kc, &kt_classes)?;
+            }
+            if !java_sources.is_empty() {
+                cp_parts.push(kt_classes.display().to_string());
+                let argfile = app_work.join("javac-app.args");
+                let lines: Vec<String> = java_sources
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                fs::write(&argfile, lines.join("\n"))
+                    .map_err(|e| format!("failed to write javac argfile: {e}"))?;
+                let mut cmd = Command::new(&toolchain.javac);
+                cmd.arg("--release")
+                    .arg(target_module.effective_jvm_target())
+                    .arg("-classpath")
+                    .arg(cp_parts.join(":"))
+                    .arg("-d")
+                    .arg(&kt_classes)
+                    .arg(format!("@{}", argfile.display()));
+                run_cmd_logged(
+                    &format!("javac :{}", target_module.name),
+                    &mut cmd,
+                    Some(out_dir),
+                )?;
+            }
+            if !want_reports {
+                cas.store_dir(&key, &kt_classes)?;
+            }
+        }
+        let dur = t.elapsed();
+        let label = format_kt_stage_label(
+            &target_module.name,
+            target_module.compose,
+            target_module.serialization,
+            &resolved_plugs.tags,
+            used_daemon,
+            used_ic,
+            compiled_summary.as_deref(),
+        );
+        ui.finish_stage(&label, dur, hit);
+        stages.push(StageReport {
+            label,
+            duration: dur,
+            cache_hit: hit,
+        });
+    }
+
+    // Stage: Opt-in JVM bytecode transformations (e.g. "hilt" superclass rewriter, ASM hooks).
+    let mut all_bytecode_transforms: Vec<String> = Vec::new();
+    for m in &ordered_modules {
+        for tr in &m.bytecode_transforms {
+            let trimmed = tr.trim();
+            if !trimmed.is_empty() && !all_bytecode_transforms.iter().any(|x| x == trimmed) {
+                all_bytecode_transforms.push(trimmed.to_string());
+            }
+        }
+    }
+    let transformed_class_root: Option<PathBuf> = if !all_bytecode_transforms.is_empty() {
+        let bc_in = app_work.join("bytecode-in");
+        let bc_out = app_work.join("bytecode-out");
+        let mut h = Sha256::new();
+        h.update(b"stage=bytecode-v1\0");
+        h.update(toolchain.kotlinc_fingerprint.as_bytes());
+        h.update(toolchain.platform_name.as_bytes());
+        h.update(variant_slug.as_bytes());
+        for tr in &all_bytecode_transforms {
+            h.update(tr.as_bytes());
+            h.update(b"\0");
+            for tok in tr.split_whitespace() {
+                let p = if Path::new(tok).is_absolute() {
+                    PathBuf::from(tok)
+                } else {
+                    project_dir.join(tok)
+                };
+                if p.is_file() {
+                    hash_file_into(&mut h, tok, &p)?;
+                }
+            }
+        }
+        for dep in &order {
+            if let Some(dir) = lib_class_dirs.get(dep) {
+                hash_dir_files(&mut h, &format!("lib:{dep}"), dir, "class")?;
+            }
+        }
+        hash_dir_files(&mut h, "app", &kt_classes, "class")?;
+        for dh in &dep_hashes {
+            h.update(dh.as_bytes());
+        }
+        for rh in &extra_runtime_hashes {
+            h.update(rh.as_bytes());
+        }
+        let key = h.finish_hex();
+
+        let summary_names: Vec<&str> = all_bytecode_transforms
+            .iter()
+            .map(|s| {
+                if s.eq_ignore_ascii_case("hilt") {
+                    "hilt"
+                } else {
+                    "custom"
+                }
+            })
+            .collect();
+        let stage_title = format!("bytecode ({})", summary_names.join("+"));
+        let t_bc = Instant::now();
+        ui.start_stage(&stage_title);
+        let hit = cas.restore_dir(&key, &bc_out)?;
+        let mut rewritten_note = String::new();
+        if !hit {
+            if bc_in.exists() {
+                fs::remove_dir_all(&bc_in)
+                    .map_err(|e| format!("failed to clear {}: {e}", bc_in.display()))?;
+            }
+            fs::create_dir_all(&bc_in)
+                .map_err(|e| format!("failed to create {}: {e}", bc_in.display()))?;
+            for dep in &order {
+                if let Some(dir) = lib_class_dirs.get(dep) {
+                    copy_dir_recursive(dir, &bc_in)?;
+                }
+            }
+            copy_dir_recursive(&kt_classes, &bc_in)?;
+
+            let mut bc_cp = vec![
+                toolchain.android_jar.clone(),
+                toolchain.kotlin_stdlib.clone(),
+                r_classes.clone(),
+            ];
+            bc_cp.extend(dep_jars.iter().cloned());
+            bc_cp.extend(extra_runtime_jars.iter().cloned());
+
+            let report = run_bytecode_transforms(
+                &all_bytecode_transforms,
+                &bc_in,
+                &bc_out,
+                &BytecodeTransformContext {
+                    project_dir,
+                    out_dir,
+                    module_name: &target_module.name,
+                    variant_label: &variant_slug,
+                    build_type: build_type.as_str(),
+                    application_id: &variant.application_id,
+                    classpath: &bc_cp,
+                },
+            )?;
+            warnings.extend(report.warnings);
+            if report.rewritten_classes > 0 {
+                rewritten_note = format!(", {} rewritten", report.rewritten_classes);
+            }
+            cas.store_dir(&key, &bc_out)?;
+        }
+        let dur = t_bc.elapsed();
+        let label = format!("bytecode ({}{rewritten_note})", summary_names.join("+"));
+        ui.finish_stage(&label, dur, hit);
+        stages.push(StageReport {
+            label,
+            duration: dur,
+            cache_hit: hit,
+        });
+        Some(bc_out)
+    } else {
+        None
+    };
+
+    // Collect app + local library class files.
+    let mut all_class_files = Vec::new();
+    collect_files(&r_classes, "class", &mut all_class_files)?;
+    if let Some(ref bc_root) = transformed_class_root {
+        collect_files(bc_root, "class", &mut all_class_files)?;
+    } else {
+        collect_files(&kt_classes, "class", &mut all_class_files)?;
+        for dep in &order {
+            if let Some(dir) = lib_class_dirs.get(dep) {
+                collect_files(dir, "class", &mut all_class_files)?;
+            }
+        }
+    }
+    all_class_files.sort();
+
+    let mut r8_shrunk_base: Option<PathBuf> = None;
+
+    if opts.shrink {
+        // Stage: R8 shrinking / optimization / obfuscation + resource shrinking + mapping export
+        let d8_jar = toolchain.d8_jar.as_ref().ok_or_else(|| {
+            "R8 shrinking requested, but build-tools lib/d8.jar was not found".to_string()
+        })?;
+        let baseline_pg = app_work.join("rbuild-baseline.pro");
+        let mod_root = target_module
+            .manifest
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent());
+        let app_pg = mod_root
+            .map(|p| p.join("proguard-rules.pro"))
+            .filter(|p| p.is_file());
+        let custom_pg_files = resolve_custom_proguard_files(target_module, mod_root)?;
+        let r8_out_dir = app_work.join("r8-out");
+        let r8_dex_dir = r8_out_dir.join("dex");
+        let r8_map_file = r8_out_dir.join("mapping.txt");
+        let r8_shrunk_apk = r8_out_dir.join("shrunk-base.apk");
+        let rule_count = aar_proguard_files.len()
+            + ksp_proguard_files.len()
+            + usize::from(aapt_pg_rules.is_file())
+            + usize::from(app_pg.is_some())
+            + custom_pg_files.len();
+
+        let mut h = Sha256::new();
+        h.update(b"stage=r8-v5\0");
+        h.update(if opts.bundle { b"aab=1" } else { b"aab=0" });
+        h.update(toolchain.build_tools_version.as_bytes());
+        h.update(toolchain.platform_name.as_bytes());
+        h.update(toolchain.kotlinc_fingerprint.as_bytes());
+        h.update(&target_module.min_sdk.to_le_bytes());
+        if base_apk.is_file() {
+            hash_file_into(&mut h, "base.apk", &base_apk)?;
+        }
+        for cf in &all_class_files {
+            let rel = cf.strip_prefix(&work_root).unwrap_or(cf);
+            hash_file_into(&mut h, &rel.to_string_lossy(), cf)?;
+        }
+        for dh in &dep_hashes {
+            h.update(dh.as_bytes());
+        }
+        for rh in &extra_runtime_hashes {
+            h.update(rh.as_bytes());
+        }
+        if aapt_pg_rules.is_file() {
+            hash_file_into(&mut h, "aapt_rules.pro", &aapt_pg_rules)?;
+        }
+        for pg in &aar_proguard_files {
+            hash_file_into(&mut h, &pg.to_string_lossy(), pg)?;
+        }
+        for (rel, pg) in &ksp_proguard_files {
+            hash_file_into(&mut h, rel, pg)?;
+        }
+        if let Some(ref apg) = app_pg {
+            hash_file_into(&mut h, "proguard-rules.pro", apg)?;
+        }
+        for (rel, cpg) in &custom_pg_files {
+            hash_file_into(&mut h, rel, cpg)?;
+        }
+        let key = h.finish_hex();
+
+        let t = Instant::now();
+        ui.start_stage(&format!("r8 shrink ({rule_count} pro rules)"));
+        let hit = cas.restore_dir(&key, &r8_out_dir)?;
+        let mut res_note = String::new();
+        if !hit {
+            fs::create_dir_all(&r8_dex_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+            // Mirrors safe proguard-android-optimize.txt defaults without stripping Log.* silently.
+            let baseline_rules = "\
+                -dontwarn **\n\
+                -allowaccessmodification\n\
+                -dontusemixedcaseclassnames\n\
+                -dontskipnonpubliclibraryclasses\n\
+                -repackageclasses ''\n\
+                -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable\n\
+                -keep class kotlin.Metadata { *; }\n\
+            ";
+            fs::write(&baseline_pg, baseline_rules)
+                .map_err(|e| format!("failed to write baseline proguard rules: {e}"))?;
+
+            let use_r8_res = base_apk.is_file()
+                && r8_supports_android_resources(
+                    &toolchain.java,
+                    d8_jar,
+                    &toolchain.build_tools_version,
+                    cas.root(),
+                );
+            let proto_in = if opts.bundle {
+                base_apk.clone()
+            } else {
+                app_work.join("base-proto.apk")
+            };
+            let proto_out = if opts.bundle {
+                r8_shrunk_apk.clone()
+            } else {
+                app_work.join("shrunk-proto.apk")
+            };
+            if use_r8_res && !opts.bundle {
+                let mut conv_in = Command::new(&toolchain.aapt2);
+                conv_in
+                    .arg("convert")
+                    .arg("--output-format")
+                    .arg("proto")
+                    .arg("-o")
+                    .arg(&proto_in)
+                    .arg(&base_apk);
+                run_cmd_logged("aapt2 convert (proto)", &mut conv_in, Some(out_dir))?;
+            }
+
+            let mut cmd = Command::new(&toolchain.java);
+            cmd.arg(jvm_heap_arg_for(JvmHeapProfile::R8))
+                .arg("-cp")
+                .arg(d8_jar)
+                .arg("com.android.tools.r8.R8")
+                .arg("--release")
+                .arg("--min-api")
+                .arg(target_module.min_sdk.to_string())
+                .arg("--lib")
+                .arg(&toolchain.android_jar)
+                .arg("--output")
+                .arg(&r8_dex_dir)
+                .arg("--pg-map-output")
+                .arg(&r8_map_file)
+                .arg("--pg-conf")
+                .arg(&baseline_pg);
+            if use_r8_res {
+                cmd.arg("--android-resources")
+                    .arg(&proto_in)
+                    .arg(&proto_out);
+            }
+            if aapt_pg_rules.is_file() {
+                cmd.arg("--pg-conf").arg(&aapt_pg_rules);
+            }
+            for pg in &aar_proguard_files {
+                cmd.arg("--pg-conf").arg(pg);
+            }
+            for (_, pg) in &ksp_proguard_files {
+                cmd.arg("--pg-conf").arg(pg);
+            }
+            if let Some(ref apg) = app_pg {
+                cmd.arg("--pg-conf").arg(apg);
+            }
+            for (_, cpg) in &custom_pg_files {
+                cmd.arg("--pg-conf").arg(cpg);
+            }
+            for cf in &all_class_files {
+                cmd.arg(cf);
+            }
+            for j in &dep_jars {
+                cmd.arg(j);
+            }
+            for j in &extra_runtime_jars {
+                cmd.arg(j);
+            }
+            cmd.arg(&toolchain.kotlin_stdlib);
+            let r8_out = run_cmd_logged("r8", &mut cmd, Some(out_dir))?;
+            warnings.extend(extract_r8_warnings(&r8_out));
+
+            if use_r8_res && !opts.bundle && proto_out.is_file() {
+                let mut conv_out = Command::new(&toolchain.aapt2);
+                conv_out
+                    .arg("convert")
+                    .arg("--output-format")
+                    .arg("binary")
+                    .arg("--enable-compact-entries");
+                if target_module.min_sdk >= 32 {
+                    conv_out.arg("--enable-sparse-encoding");
+                }
+                conv_out.arg("-o").arg(&r8_shrunk_apk).arg(&proto_out);
+                run_cmd_logged("aapt2 convert (binary)", &mut conv_out, Some(out_dir))?;
+                // Also shorten resource paths cleanly (safe; does not rename resource entries).
+                let opt_tmp = app_work.join("opt-base.apk");
+                let mut opt_cmd = Command::new(&toolchain.aapt2);
+                opt_cmd
+                    .arg("optimize")
+                    .arg("--enable-compact-entries")
+                    .arg("--shorten-resource-paths");
+                if target_module.min_sdk >= 32 {
+                    opt_cmd.arg("--enable-sparse-encoding");
+                }
+                opt_cmd.arg("-o").arg(&opt_tmp).arg(&r8_shrunk_apk);
+                if run_cmd_logged("aapt2 optimize", &mut opt_cmd, Some(out_dir)).is_ok()
+                    && opt_tmp.is_file()
+                {
+                    let _ = fs::rename(&opt_tmp, &r8_shrunk_apk);
+                }
+            } else if !opts.bundle && base_apk.is_file() {
+                let mut opt_cmd = Command::new(&toolchain.aapt2);
+                opt_cmd
+                    .arg("optimize")
+                    .arg("--enable-compact-entries")
+                    .arg("--shorten-resource-paths");
+                if target_module.min_sdk >= 32 {
+                    opt_cmd.arg("--enable-sparse-encoding");
+                }
+                opt_cmd.arg("-o").arg(&r8_shrunk_apk).arg(&base_apk);
+                if run_cmd_logged("aapt2 optimize", &mut opt_cmd, Some(out_dir)).is_err() {
+                    let _ = fs::remove_file(&r8_shrunk_apk);
+                }
+                warnings.push(format!(
+                    "r8: build-tools {} lacks --android-resources; use build-tools 36+ for dead resource shrinking",
+                    toolchain.build_tools_version
+                ));
+            }
+
+            cas.store_dir(&key, &r8_out_dir)?;
+        }
+
+        if r8_shrunk_apk.is_file() {
+            let orig_sz = fs::metadata(&base_apk).map(|m| m.len()).unwrap_or(0);
+            let new_sz = fs::metadata(&r8_shrunk_apk).map(|m| m.len()).unwrap_or(0);
+            if orig_sz > new_sz {
+                res_note = format!(", res -{}", fmt_bytes(orig_sz - new_sz));
+            }
+            r8_shrunk_base = Some(r8_shrunk_apk);
+        }
+        if r8_map_file.is_file() {
+            fs::create_dir_all(out_dir)
+                .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
+            let mapping_dest =
+                out_dir.join(format!("{}-{variant_slug}-mapping.txt", target_module.name));
+            fs::copy(&r8_map_file, &mapping_dest)
+                .map_err(|e| format!("failed to copy mapping.txt: {e}"))?;
+        }
+        dex_dir = r8_dex_dir;
+
+        let dur = t.elapsed();
+        let label = format!("r8 shrink ({rule_count} pro rules{res_note})");
+        ui.finish_stage(&label, dur, hit);
+        stages.push(StageReport {
+            label,
+            duration: dur,
+            cache_hit: hit,
+        });
+    } else {
+        // Incremental per-JAR dex caching + fast dex merge!
+        let mut all_jars_for_dex = dep_jars.clone();
+        all_jars_for_dex.extend(extra_runtime_jars.iter().cloned());
+        all_jars_for_dex.push(toolchain.kotlin_stdlib.clone());
+
+        let lib_dex_root = app_work.join("lib-dex");
+        let mut lib_dex_dirs: Vec<PathBuf> = Vec::with_capacity(all_jars_for_dex.len());
+        let mut lib_dex_keys: Vec<String> = Vec::with_capacity(all_jars_for_dex.len());
+        let mut uncached_items: Vec<D8JarItem> = Vec::new();
+        let mut cached_jars = 0usize;
+        let t_lib = Instant::now();
+        let total_jars = all_jars_for_dex.len();
+        let lib_detail = ui.detail_sink();
+        ui.start_stage(&format!("d8 libs ({total_jars} jars)"));
+        if let Ok(mut d) = lib_detail.lock() {
+            *d = format!("0/{total_jars} jars");
+        }
+        let unhashed: Vec<(usize, PathBuf)> = all_jars_for_dex
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (!known_jar_sha.contains_key(p)).then_some((i, p.clone())))
+            .collect();
+        let mut computed_shas: HashMap<usize, String> = HashMap::new();
+        if !unhashed.is_empty() {
+            let workers = cpu_worker_count(8).min(unhashed.len());
+            let cursor = AtomicUsize::new(0);
+            let hash_results: Vec<Result<Vec<(usize, String)>, String>> = thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let cursor = &cursor;
+                    let unhashed = &unhashed;
+                    handles.push(s.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                            if pos >= unhashed.len() {
+                                break;
+                            }
+                            let (idx, ref p) = unhashed[pos];
+                            local.push((idx, sha256_file(p)?));
+                        }
+                        Ok::<_, String>(local)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| Err("jar hash worker panicked".to_string()))
+                    })
+                    .collect()
+            });
+            for res in hash_results {
+                for (idx, sha) in res? {
+                    computed_shas.insert(idx, sha);
+                }
+            }
+        }
+        let shared_dex_cas =
+            CasCache::new(shared_cache_dir(), cas.is_enabled()).with_remote(cas.remote_config());
+        let check_shared_then_local = |key: &str, dest: &Path| -> Result<bool, String> {
+            if shared_dex_cas.restore_dir(key, dest)? {
+                return Ok(true);
+            }
+            if shared_dex_cas.root() != cas.root() && cas.restore_dir(key, dest)? {
+                let _ = shared_dex_cas.store_dir(key, dest);
+                return Ok(true);
+            }
+            Ok(false)
+        };
+        for (idx, jar_path) in all_jars_for_dex.iter().enumerate() {
+            let jar_sha = match known_jar_sha.get(jar_path) {
+                Some(s) => s.clone(),
+                None => computed_shas[&idx].clone(),
+            };
+            let single_item = D8JarItem {
+                jar_path: jar_path.clone(),
+                jar_sha: jar_sha.clone(),
+                size_bytes: fs::metadata(jar_path)
+                    .map_err(|e| format!("failed to stat {}: {e}", jar_path.display()))?
+                    .len(),
+            };
+            let single_key = d8_batch_cache_key(
+                &toolchain.build_tools_version,
+                build_type,
+                target_module.min_sdk,
+                std::slice::from_ref(&single_item),
+            );
+            let single_dest = lib_dex_root.join(&jar_sha[..16]);
+            if check_shared_then_local(&single_key, &single_dest)? {
+                lib_dex_dirs.push(single_dest);
+                lib_dex_keys.push(single_key);
+                cached_jars += 1;
+                if let Ok(mut d) = lib_detail.lock() {
+                    *d = format!("{cached_jars}/{total_jars} jars");
+                }
+            } else {
+                uncached_items.push(single_item);
+            }
+        }
+        let planned_batches = plan_d8_batches(
+            &uncached_items,
+            D8_MAX_BATCH_BYTES,
+            D8_MAX_BATCH_JARS,
+            D8_ISOLATED_JAR_BYTES,
+        );
+        let mut misses: Vec<(String, D8BatchJob)> = Vec::new();
+        for batch in planned_batches {
+            let batch_key = d8_batch_cache_key(
+                &toolchain.build_tools_version,
+                build_type,
+                target_module.min_sdk,
+                &batch,
+            );
+            let dest = if batch.len() == 1 {
+                lib_dex_root.join(&batch[0].jar_sha[..16])
+            } else {
+                lib_dex_root.join(format!("batch-{}", &batch_key[..16]))
+            };
+            // Single-JAR misses were already checked above against the exact same key.
+            let batch_hit = batch.len() > 1 && check_shared_then_local(&batch_key, &dest)?;
+            if !batch_hit {
+                misses.push((
+                    batch_key.clone(),
+                    D8BatchJob {
+                        jar_paths: batch.into_iter().map(|i| i.jar_path).collect(),
+                        out_dir: dest.clone(),
+                    },
+                ));
+            }
+            lib_dex_dirs.push(dest);
+            lib_dex_keys.push(batch_key);
+        }
+        lib_dex_keys.sort();
+        let miss_batch_count = misses.len();
+        if !misses.is_empty() {
+            let jobs: Vec<D8BatchJob> = misses
+                .iter()
+                .map(|(_, j)| D8BatchJob {
+                    jar_paths: j.jar_paths.clone(),
+                    out_dir: j.out_dir.clone(),
+                })
+                .collect();
+            let cached_before_dex = cached_jars;
+            let d8_progress = |done: usize, _total: usize| {
+                let overall = (cached_before_dex + done).min(total_jars);
+                if let Ok(mut d) = lib_detail.lock() {
+                    *d = format!("{overall}/{total_jars} jars");
+                }
+            };
+            let used_d8_daemon = run_d8_batch(
+                &jobs,
+                target_module.min_sdk,
+                build_type,
+                toolchain,
+                cas.root(),
+                &app_work,
+                opts.use_daemon,
+                Some(&d8_progress),
+            )?;
+            for (key, job) in &misses {
+                shared_dex_cas.store_dir(key, &job.out_dir)?;
+            }
+            let dtag = if used_d8_daemon { ", daemon" } else { "" };
+            let bword = if miss_batch_count == 1 {
+                "batch"
+            } else {
+                "batches"
+            };
+            let dur = t_lib.elapsed();
+            let label = format!(
+                "d8 libs ({} jars, {miss_batch_count} {bword}{dtag})",
+                all_jars_for_dex.len()
+            );
+            ui.finish_stage(&label, dur, false);
+            stages.push(StageReport {
+                label,
+                duration: dur,
+                cache_hit: false,
+            });
+        } else {
+            let dur = t_lib.elapsed();
+            let label = format!("d8 libs ({} jars)", all_jars_for_dex.len());
+            let hit = !all_jars_for_dex.is_empty();
+            ui.finish_stage(&label, dur, hit);
+            stages.push(StageReport {
+                label,
+                duration: dur,
+                cache_hit: hit,
+            });
+        }
+        let mut lib_dex_inputs: Vec<PathBuf> = Vec::new();
+        for dest in &lib_dex_dirs {
+            let mut jar_dex = Vec::new();
+            collect_files(dest, "dex", &mut jar_dex)?;
+            lib_dex_inputs.extend(jar_dex);
+        }
+
+        let app_dex_dir = app_work.join("app-dex");
+
+        if should_separate_lib_dex(build_type, opts.shrink, target_module.min_sdk) {
+            // Separate library DEX path (Debug + minSdk >= 21):
+            // 1) Merge external library DEXes once, keyed purely on library inputs (CAS hit on app edits).
+            let mut lib_merged_dex_files: Vec<PathBuf> = Vec::new();
+            if !lib_dex_inputs.is_empty() {
+                let lib_merged_dir = app_work.join("lib-merged-dex");
+                let mut lib_merge_h = Sha256::new();
+                lib_merge_h.update(b"stage=lib-dex-merge-v1\0");
+                lib_merge_h.update(toolchain.build_tools_version.as_bytes());
+                lib_merge_h.update(build_type.as_str().as_bytes());
+                lib_merge_h.update(&target_module.min_sdk.to_le_bytes());
+                for k in &lib_dex_keys {
+                    lib_merge_h.update(k.as_bytes());
+                }
+                let lib_merge_key = lib_merge_h.finish_hex();
+
+                let t_lib_merge = Instant::now();
+                ui.start_stage(&format!("d8 libs merge ({} dex)", lib_dex_inputs.len()));
+                let lib_merge_hit = check_shared_then_local(&lib_merge_key, &lib_merged_dir)?;
+                let mut lib_merge_used_daemon = false;
+                if !lib_merge_hit {
+                    lib_merge_used_daemon = run_d8_dex(D8DexRequest {
+                        inputs: &lib_dex_inputs,
+                        libs: std::slice::from_ref(&toolchain.android_jar),
+                        classpath: &[],
+                        out_dir: &lib_merged_dir,
+                        min_sdk: target_module.min_sdk,
+                        build_type,
+                        intermediate: false,
+                        toolchain,
+                        cache_root: cas.root(),
+                        use_daemon: opts.use_daemon,
+                    })?;
+                    shared_dex_cas.store_dir(&lib_merge_key, &lib_merged_dir)?;
+                }
+                lib_merged_dex_files = collect_sorted_dex_files(&lib_merged_dir)?;
+                let dur = t_lib_merge.elapsed();
+                let label = format!(
+                    "d8 libs merge ({} -> {} dex{})",
+                    lib_dex_inputs.len(),
+                    lib_merged_dex_files.len(),
+                    if lib_merge_used_daemon {
+                        ", daemon"
+                    } else {
+                        ""
+                    }
+                );
+                ui.finish_stage(&label, dur, lib_merge_hit);
+                stages.push(StageReport {
+                    label,
+                    duration: dur,
+                    cache_hit: lib_merge_hit,
+                });
+            }
+
+            // 2) Compile app + local module classes into standalone final DEX(es) with library classpath.
+            let app_dex_key = {
+                let mut h = Sha256::new();
+                h.update(b"stage=app-dex-sep-v1\0");
+                h.update(toolchain.build_tools_version.as_bytes());
+                h.update(build_type.as_str().as_bytes());
+                h.update(&target_module.min_sdk.to_le_bytes());
+                for dh in &dep_hashes {
+                    h.update(dh.as_bytes());
+                }
+                for rh in &extra_runtime_hashes {
+                    h.update(rh.as_bytes());
+                }
+                for cf in &all_class_files {
+                    let rel = cf.strip_prefix(&work_root).unwrap_or(cf);
+                    hash_file_into(&mut h, &rel.to_string_lossy(), cf)?;
+                }
+                h.finish_hex()
+            };
+            let cp_hash = {
+                let mut h = Sha256::new();
+                h.update(toolchain.platform_name.as_bytes());
+                for dh in &dep_hashes {
+                    h.update(dh.as_bytes());
+                }
+                for rh in &extra_runtime_hashes {
+                    h.update(rh.as_bytes());
+                }
+                h.finish_hex()
+            };
+            let class_roots = if let Some(ref bc_root) = transformed_class_root {
+                vec![r_classes.clone(), bc_root.clone()]
+            } else {
+                let mut roots = vec![r_classes.clone(), kt_classes.clone()];
+                for dep in &order {
+                    if let Some(dir) = lib_class_dirs.get(dep) {
+                        roots.push(dir.clone());
+                    }
+                }
+                roots
+            };
+            let dex_target_id = sha256_bytes(
+                format!("dex-sep-v1|{}|{}", variant_slug, target_module.name).as_bytes(),
+            )[..16]
+                .to_string();
+            let t_app_dex = Instant::now();
+            ui.start_stage(&format!("d8 app ({} classes)", all_class_files.len()));
+            let app_dex_hit = cas.restore_dir(&app_dex_key, &app_dex_dir)?;
+            let label = if !app_dex_hit {
+                let (_used_daemon, lbl) = run_d8_app_maybe_incremental(
+                    &dex_target_id,
+                    &class_roots,
+                    std::slice::from_ref(&toolchain.android_jar),
+                    &all_jars_for_dex,
+                    &app_dex_dir,
+                    target_module.min_sdk,
+                    build_type,
+                    false,
+                    &cp_hash,
+                    toolchain,
+                    cas,
+                    &app_work,
+                    opts.use_daemon,
+                    &mut warnings,
+                )?;
+                cas.store_dir(&app_dex_key, &app_dex_dir)?;
+                lbl
+            } else {
+                format!("d8 app ({} classes)", all_class_files.len())
+            };
+            let dur = t_app_dex.elapsed();
+            ui.finish_stage(&label, dur, app_dex_hit);
+            stages.push(StageReport {
+                label,
+                duration: dur,
+                cache_hit: app_dex_hit,
+            });
+
+            // 3) Pack app DEX + pre-merged library DEXes sequentially without re-merging libraries.
+            let app_dex_files = collect_sorted_dex_files(&app_dex_dir)?;
+            let t_pack = Instant::now();
+            let total_dex =
+                assemble_separate_dex_dir(&app_dex_files, &lib_merged_dex_files, &dex_dir)?;
+            let dur = t_pack.elapsed();
+            let label = format!(
+                "dex pack ({} app + {} lib -> {total_dex})",
+                app_dex_files.len(),
+                lib_merged_dex_files.len()
+            );
+            ui.finish_stage(&label, dur, false);
+            stages.push(StageReport {
+                label,
+                duration: dur,
+                cache_hit: false,
+            });
+        } else {
+            // Combined D8 merge path (minSdk < 21 or Release without R8 shrink).
+            let app_dex_key = {
+                let mut h = Sha256::new();
+                h.update(b"stage=app-dex-v1\0");
+                h.update(toolchain.build_tools_version.as_bytes());
+                h.update(build_type.as_str().as_bytes());
+                h.update(&target_module.min_sdk.to_le_bytes());
+                for cf in &all_class_files {
+                    let rel = cf.strip_prefix(&work_root).unwrap_or(cf);
+                    hash_file_into(&mut h, &rel.to_string_lossy(), cf)?;
+                }
+                h.finish_hex()
+            };
+            let class_roots = if let Some(ref bc_root) = transformed_class_root {
+                vec![r_classes.clone(), bc_root.clone()]
+            } else {
+                let mut roots = vec![r_classes.clone(), kt_classes.clone()];
+                for dep in &order {
+                    if let Some(dir) = lib_class_dirs.get(dep) {
+                        roots.push(dir.clone());
+                    }
+                }
+                roots
+            };
+            let dex_target_id = sha256_bytes(
+                format!("dex-comb-v1|{}|{}", variant_slug, target_module.name).as_bytes(),
+            )[..16]
+                .to_string();
+            let t_app_dex = Instant::now();
+            ui.start_stage(&format!("d8 app ({} classes)", all_class_files.len()));
+            let app_dex_hit = cas.restore_dir(&app_dex_key, &app_dex_dir)?;
+            let label = if !app_dex_hit {
+                let (_used_daemon, lbl) = run_d8_app_maybe_incremental(
+                    &dex_target_id,
+                    &class_roots,
+                    &[],
+                    &[],
+                    &app_dex_dir,
+                    target_module.min_sdk,
+                    build_type,
+                    true,
+                    "none",
+                    toolchain,
+                    cas,
+                    &app_work,
+                    opts.use_daemon,
+                    &mut warnings,
+                )?;
+                cas.store_dir(&app_dex_key, &app_dex_dir)?;
+                lbl
+            } else {
+                format!("d8 app ({} classes)", all_class_files.len())
+            };
+            let dur = t_app_dex.elapsed();
+            ui.finish_stage(&label, dur, app_dex_hit);
+            stages.push(StageReport {
+                label,
+                duration: dur,
+                cache_hit: app_dex_hit,
+            });
+
+            let app_dex_files = collect_sorted_dex_files(&app_dex_dir)?;
+
+            // Fast dex merge!
+            let mut merge_h = Sha256::new();
+            merge_h.update(b"stage=dex-merge-v1\0");
+            merge_h.update(toolchain.build_tools_version.as_bytes());
+            merge_h.update(build_type.as_str().as_bytes());
+            merge_h.update(&target_module.min_sdk.to_le_bytes());
+            merge_h.update(app_dex_key.as_bytes());
+            for k in &lib_dex_keys {
+                merge_h.update(k.as_bytes());
+            }
+            let merge_key = merge_h.finish_hex();
+
+            let t_merge = Instant::now();
+            let total_merge_in = app_dex_files.len() + lib_dex_inputs.len();
+            ui.start_stage(&format!("d8 merge ({total_merge_in} dex)"));
+            let merge_hit = cas.restore_dir(&merge_key, &dex_dir)?;
+            let mut merge_used_daemon = false;
+            if !merge_hit {
+                let mut merge_inputs = app_dex_files.clone();
+                merge_inputs.extend(lib_dex_inputs.iter().cloned());
+                merge_used_daemon = run_d8_dex(D8DexRequest {
+                    inputs: &merge_inputs,
+                    libs: &[],
+                    classpath: &[],
+                    out_dir: &dex_dir,
+                    min_sdk: target_module.min_sdk,
+                    build_type,
+                    intermediate: false,
+                    toolchain,
+                    cache_root: cas.root(),
+                    use_daemon: opts.use_daemon,
+                })?;
+                cas.store_dir(&merge_key, &dex_dir)?;
+            }
+            let dur = t_merge.elapsed();
+            let label = format!(
+                "d8 merge ({total_merge_in} dex{})",
+                if merge_used_daemon { ", daemon" } else { "" }
+            );
+            ui.finish_stage(&label, dur, merge_hit);
+            stages.push(StageReport {
+                label,
+                duration: dur,
+                cache_hit: merge_hit,
+            });
+        }
+    }
+
+    let dex_files = collect_sorted_dex_files(&dex_dir)?;
+    if dex_files.is_empty() {
+        return Err("dexer produced no .dex files".to_string());
+    }
+
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
+
+    // Compile optional NDK C/C++ & Rust native libraries (.so) across dependency order.
+    let mut native_lib_dirs: Vec<PathBuf> = Vec::new();
+    for mod_name in &order {
+        let m = *by_name.get(mod_name.as_str()).expect("in order");
+        let t_nat = Instant::now();
+        if let Some((dir, count, hit)) = build_module_native(
+            m,
+            build_type,
+            toolchain,
+            cas,
+            &work_root.join(mod_name),
+            opts.offline,
+        )? {
+            native_lib_dirs.push(dir);
+            let dur = t_nat.elapsed();
+            let label = format!("ndk :{} ({count} .so)", m.name);
+            ui.finish_stage(&label, dur, hit);
+            stages.push(StageReport {
+                label,
+                duration: dur,
+                cache_hit: hit,
+            });
+        }
+    }
+
+    // Collect merged assets/, native jniLibs/, NDK .so outputs, and KSP2 generated resources.
+    let mut extra_map: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for dir in &aar_assets_dirs {
+        collect_mapped_dir(dir, "assets", &mut extra_map)?;
+    }
+    for dir in &aar_jni_dirs {
+        collect_mapped_dir(dir, "lib", &mut extra_map)?;
+    }
+    for (rel, rf) in ksp_res_extras {
+        extra_map.insert(rel, rf);
+    }
+    for mod_name in &order {
+        let m = *by_name.get(mod_name.as_str()).expect("in order");
+        collect_mapped_dir(&m.assets_dir, "assets", &mut extra_map)?;
+        collect_mapped_dir(&m.jni_libs_dir, "lib", &mut extra_map)?;
+    }
+    for dir in &native_lib_dirs {
+        collect_mapped_dir(dir, "lib", &mut extra_map)?;
+    }
+    let mut pkg_excludes: Vec<&str> = Vec::new();
+    for mod_name in &order {
+        let m = *by_name.get(mod_name.as_str()).expect("in order");
+        for pat in &m.packaging_excludes {
+            pkg_excludes.push(pat.as_str());
+        }
+    }
+    if !pkg_excludes.is_empty() {
+        filter_packaging_excludes(&mut extra_map, &pkg_excludes);
+    }
+
+    if target_module.page_align_16k {
+        let t_chk = Instant::now();
+        let mut checked_so = 0usize;
+        for (zip_name, path) in &extra_map {
+            if zip_name.starts_with("lib/") && zip_name.ends_with(".so") {
+                checked_so += 1;
+                let data = fs::read(path)
+                    .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+                match check_elf_16k_alignment(&data) {
+                    Ok(align) if align < ELF_PAGE_SIZE_16K => {
+                        warnings.push(format!(
+                            "native lib '{zip_name}' PT_LOAD p_align={align} < 16384 (not 16 KB aligned)"
+                        ));
+                    }
+                    Err(reason) => {
+                        warnings.push(format!(
+                            "could not verify ELF alignment of '{zip_name}': {reason}"
+                        ));
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
+        if checked_so > 0 {
+            let dur = t_chk.elapsed();
+            let label = format!("16k elf check ({checked_so} .so)");
+            ui.finish_stage(&label, dur, false);
+            stages.push(StageReport {
+                label,
+                duration: dur,
+                cache_hit: false,
+            });
+        }
+    }
+
+    let extra_entries: Vec<(String, PathBuf)> = extra_map.into_iter().collect();
+
+    if opts.bundle {
+        let final_aab = out_dir.join(format!("{}-{variant_slug}.aab", target_module.name));
+        let t_aab = Instant::now();
+        ui.start_stage(&format!(
+            "aab pack ({} dex, {} extra)",
+            dex_files.len(),
+            extra_entries.len()
+        ));
+        assemble_aab(
+            r8_shrunk_base.as_deref().unwrap_or(&base_apk),
+            &dex_files,
+            &extra_entries,
+            &app_work.join("aab-stage"),
+            &toolchain.jar,
+            &final_aab,
+        )?;
+        let dur_aab = t_aab.elapsed();
+        let label_aab = format!(
+            "aab pack ({} dex, {} extra)",
+            dex_files.len(),
+            extra_entries.len()
+        );
+        ui.finish_stage(&label_aab, dur_aab, false);
+        stages.push(StageReport {
+            label: label_aab,
+            duration: dur_aab,
+            cache_hit: false,
+        });
+
+        let t_sign = Instant::now();
+        let label_sign = if resolved_signing.is_debug {
+            "jarsigner sign".to_string()
+        } else {
+            "jarsigner sign (custom ks)".to_string()
+        };
+        ui.start_stage(&label_sign);
+        let mut cmd = Command::new(&toolchain.jarsigner);
+        cmd.arg("-keystore")
+            .arg(&resolved_signing.store_file)
+            .arg("-storepass:env")
+            .arg("RBUILD_TMP_STORE_PASS")
+            .arg("-keypass:env")
+            .arg("RBUILD_TMP_KEY_PASS")
+            .arg(&final_aab)
+            .arg(&resolved_signing.key_alias)
+            .env("RBUILD_TMP_STORE_PASS", &resolved_signing.store_password)
+            .env("RBUILD_TMP_KEY_PASS", &resolved_signing.key_password);
+        run_cmd_logged("jarsigner", &mut cmd, Some(out_dir))?;
+        let dur_sign = t_sign.elapsed();
+        ui.finish_stage(&label_sign, dur_sign, false);
+        stages.push(StageReport {
+            label: label_sign,
+            duration: dur_sign,
+            cache_hit: false,
+        });
+
+        let t_ver = Instant::now();
+        ui.start_stage("jarsigner verify");
+        let mut vcmd = Command::new(&toolchain.jarsigner);
+        vcmd.arg("-verify").arg(&final_aab);
+        let verify_output = run_cmd_logged("jarsigner verify", &mut vcmd, Some(out_dir))?;
+        let dur_ver = t_ver.elapsed();
+        ui.finish_stage("jarsigner verify", dur_ver, false);
+        stages.push(StageReport {
+            label: "jarsigner verify".to_string(),
+            duration: dur_ver,
+            cache_hit: false,
+        });
+
+        let artifact_bytes = fs::metadata(&final_aab)
+            .map_err(|e| format!("failed to stat {}: {e}", final_aab.display()))?
+            .len();
+        let total_post = target_module.post_build.len() + ws.post_build.len();
+        if total_post > 0 {
+            let t_post = Instant::now();
+            let label = format!("post-build hooks ({total_post})");
+            ui.start_stage(&label);
+            if !target_module.post_build.is_empty() {
+                run_build_hooks(
+                    "post_build",
+                    &target_module.post_build,
+                    project_dir,
+                    out_dir,
+                    &target_module.name,
+                    &variant_slug,
+                    build_type.as_str(),
+                    &variant.application_id,
+                    Some(&final_aab),
+                )?;
+            }
+            if !ws.post_build.is_empty() {
+                run_build_hooks(
+                    "post_build",
+                    &ws.post_build,
+                    project_dir,
+                    out_dir,
+                    &target_module.name,
+                    &variant_slug,
+                    build_type.as_str(),
+                    &variant.application_id,
+                    Some(&final_aab),
+                )?;
+            }
+            let dur = t_post.elapsed();
+            ui.finish_stage(&label, dur, false);
+            stages.push(StageReport {
+                label,
+                duration: dur,
+                cache_hit: false,
+            });
+        }
+        return Ok(BuildResult {
+            artifact_path: final_aab,
+            artifact_bytes,
+            total_duration: total_start.elapsed(),
+            stages,
+            warnings,
+            verify_output,
+            application_id: variant.application_id.clone(),
+        });
+    }
+
+    // APK path: pure-Rust ZIP append -> zipalign -> apksigner sign -> apksigner verify
+    let pack_base_apk = r8_shrunk_base.as_deref().unwrap_or(&base_apk);
+    let unaligned_apk = app_work.join("unaligned.apk");
+    {
+        let t = Instant::now();
+        ui.start_stage(&format!(
+            "zip pack ({} dex, {} extra)",
+            dex_files.len(),
+            extra_entries.len()
+        ));
+        let mut entries = Vec::new();
+        for dex in &dex_files {
+            let name = dex
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| "Invalid dex file name".to_string())?
+                .to_string();
+            entries.push((name, dex.clone()));
+        }
+        entries.extend(extra_entries.iter().cloned());
+        let deflate_level = if build_type == BuildType::Release || opts.shrink {
+            DeflateLevel::Best
+        } else {
+            DeflateLevel::Fast
+        };
+        let stats =
+            append_files_to_apk_with_level(pack_base_apk, &unaligned_apk, &entries, deflate_level)?;
+        let level_tag = match deflate_level {
+            DeflateLevel::Fast => "fast",
+            DeflateLevel::Best => "best",
+        };
+        let label = if stats.deflated_entries > 0 && stats.raw_bytes > 0 {
+            let saved_pct = 100.0 * (1.0 - (stats.packed_bytes as f64 / stats.raw_bytes as f64));
+            format!(
+                "zip pack ({} dex, {} extra, {level_tag} -{saved_pct:.0}%)",
+                dex_files.len(),
+                extra_entries.len()
+            )
+        } else {
+            format!(
+                "zip pack ({} dex, {} extra)",
+                dex_files.len(),
+                extra_entries.len()
+            )
+        };
+        let dur = t.elapsed();
+        ui.finish_stage(&label, dur, false);
+        stages.push(StageReport {
+            label,
+            duration: dur,
+            cache_hit: false,
+        });
+    }
+
+    let final_apk = out_dir.join(format!("{}-{variant_slug}.apk", target_module.name));
+    {
+        let t = Instant::now();
+        let label = if target_module.page_align_16k {
+            "zipalign (16k)".to_string()
+        } else {
+            "zipalign".to_string()
+        };
+        ui.start_stage(&label);
+        let mut cmd = Command::new(&toolchain.zipalign);
+        cmd.arg("-f");
+        if target_module.page_align_16k {
+            cmd.arg("-P").arg("16");
+        } else {
+            cmd.arg("-p");
+        }
+        cmd.arg("4").arg(&unaligned_apk).arg(&final_apk);
+        run_cmd_logged("zipalign", &mut cmd, Some(out_dir))?;
+        let dur = t.elapsed();
+        ui.finish_stage(&label, dur, false);
+        stages.push(StageReport {
+            label,
+            duration: dur,
+            cache_hit: false,
+        });
+    }
+
+    {
+        let t = Instant::now();
+        ui.start_stage("apksigner sign");
+        let signed_tmp = app_work.join("signed.apk");
+        let warm_signed = run_warm_sign(WarmSignRequest {
+            in_apk: &final_apk,
+            out_apk: &signed_tmp,
+            store_file: &resolved_signing.store_file,
+            store_password: &resolved_signing.store_password,
+            key_alias: &resolved_signing.key_alias,
+            key_password: &resolved_signing.key_password,
+            min_sdk: target_module.min_sdk,
+            toolchain,
+            cache_root: cas.root(),
+            use_daemon: opts.use_daemon,
+        })?;
+        if warm_signed {
+            fs::rename(&signed_tmp, &final_apk)
+                .map_err(|e| format!("failed to finalize signed APK: {e}"))?;
+        } else {
+            let mut cmd = Command::new(&toolchain.apksigner);
+            cmd.arg("sign")
+                .arg("--ks")
+                .arg(&resolved_signing.store_file)
+                .arg("--ks-pass")
+                .arg("env:RBUILD_TMP_STORE_PASS")
+                .arg("--key-pass")
+                .arg("env:RBUILD_TMP_KEY_PASS")
+                .arg("--ks-key-alias")
+                .arg(&resolved_signing.key_alias)
+                .arg(&final_apk)
+                .env("RBUILD_TMP_STORE_PASS", &resolved_signing.store_password)
+                .env("RBUILD_TMP_KEY_PASS", &resolved_signing.key_password);
+            run_cmd_logged("apksigner sign", &mut cmd, Some(out_dir))?;
+        }
+        let label = match (warm_signed, resolved_signing.is_debug) {
+            (true, true) => "apksigner sign (daemon)",
+            (true, false) => "apksigner sign (daemon, ks)",
+            (false, true) => "apksigner sign",
+            (false, false) => "apksigner sign (custom ks)",
+        };
+        let dur = t.elapsed();
+        ui.finish_stage(label, dur, false);
+        stages.push(StageReport {
+            label: label.to_string(),
+            duration: dur,
+            cache_hit: false,
+        });
+    }
+
+    let verify_output = {
+        let t = Instant::now();
+        ui.start_stage("apksigner verify");
+        let warm_out = run_warm_verify(&final_apk, toolchain, cas.root(), opts.use_daemon)?;
+        let (out, warm_verified) = match warm_out {
+            Some(report) => (report, true),
+            None => {
+                let mut cmd = Command::new(&toolchain.apksigner);
+                cmd.arg("verify")
+                    .arg("--verbose")
+                    .arg("--print-certs")
+                    .arg(&final_apk);
+                (
+                    run_cmd_logged("apksigner verify", &mut cmd, Some(out_dir))?,
+                    false,
+                )
+            }
+        };
+        let dur = t.elapsed();
+        let label = if warm_verified {
+            "apksigner verify (daemon)".to_string()
+        } else {
+            "apksigner verify".to_string()
+        };
+        ui.finish_stage(&label, dur, false);
+        stages.push(StageReport {
+            label,
+            duration: dur,
+            cache_hit: false,
+        });
+        out
+    };
+
+    let artifact_bytes = fs::metadata(&final_apk)
+        .map_err(|e| format!("failed to stat {}: {e}", final_apk.display()))?
+        .len();
+
+    let total_post = target_module.post_build.len() + ws.post_build.len();
+    if total_post > 0 {
+        let t_post = Instant::now();
+        let label = format!("post-build hooks ({total_post})");
+        ui.start_stage(&label);
+        if !target_module.post_build.is_empty() {
+            run_build_hooks(
+                "post_build",
+                &target_module.post_build,
+                project_dir,
+                out_dir,
+                &target_module.name,
+                &variant_slug,
+                build_type.as_str(),
+                &variant.application_id,
+                Some(&final_apk),
+            )?;
+        }
+        if !ws.post_build.is_empty() {
+            run_build_hooks(
+                "post_build",
+                &ws.post_build,
+                project_dir,
+                out_dir,
+                &target_module.name,
+                &variant_slug,
+                build_type.as_str(),
+                &variant.application_id,
+                Some(&final_apk),
+            )?;
+        }
+        let dur = t_post.elapsed();
+        ui.finish_stage(&label, dur, false);
+        stages.push(StageReport {
+            label,
+            duration: dur,
+            cache_hit: false,
+        });
+    }
+
+    Ok(BuildResult {
+        artifact_path: final_apk,
+        artifact_bytes,
+        total_duration: total_start.elapsed(),
+        stages,
+        warnings,
+        verify_output,
+        application_id: variant.application_id.clone(),
+    })
+}
+
+fn resolve_custom_proguard_files(
+    module: &ModuleConfig,
+    mod_root: Option<&Path>,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut out = Vec::with_capacity(module.proguard_files.len());
+    for entry in &module.proguard_files {
+        let p = Path::new(entry);
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Some(root) = mod_root {
+            root.join(p)
+        } else {
+            p.to_path_buf()
+        };
+        if !resolved.is_file() {
+            return Err(format!(
+                ":{} custom proguard file not found: {}",
+                module.name,
+                resolved.display()
+            ));
+        }
+        out.push((entry.clone(), resolved));
+    }
+    Ok(out)
+}
+
+fn filter_packaging_excludes(extra_map: &mut BTreeMap<String, PathBuf>, patterns: &[&str]) {
+    extra_map.retain(|zip_name, _| {
+        !patterns
+            .iter()
+            .any(|pat| matches_packaging_exclude(zip_name, pat))
+    });
+}
+
+fn matches_packaging_exclude(path: &str, pattern: &str) -> bool {
+    let norm_path = path.trim_start_matches('/').replace('\\', "/");
+    let norm_pat = pattern.trim().trim_start_matches('/').replace('\\', "/");
+    if norm_pat.is_empty() {
+        return false;
+    }
+    let p_segs: Vec<&str> = norm_path.split('/').collect();
+    let pat_segs: Vec<&str> = norm_pat.split('/').collect();
+    match_segments(&p_segs, &pat_segs)
+}
+
+fn match_segments(path: &[&str], pat: &[&str]) -> bool {
+    if pat.is_empty() {
+        return path.is_empty();
+    }
+    if pat[0] == "**" {
+        if match_segments(path, &pat[1..]) {
+            return true;
+        }
+        return !path.is_empty() && match_segments(&path[1..], pat);
+    }
+    if path.is_empty() {
+        return false;
+    }
+    match_single_segment(path[0], pat[0]) && match_segments(&path[1..], &pat[1..])
+}
+
+fn match_single_segment(text: &str, pat: &str) -> bool {
+    let t = text.as_bytes();
+    let p = pat.as_bytes();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            ti += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separates_lib_dex_only_for_debug_min_sdk_21_plus() {
+        assert!(should_separate_lib_dex(BuildType::Debug, false, 21));
+        assert!(should_separate_lib_dex(BuildType::Debug, false, 24));
+        assert!(!should_separate_lib_dex(BuildType::Debug, false, 19));
+        assert!(!should_separate_lib_dex(BuildType::Debug, true, 24));
+        assert!(!should_separate_lib_dex(BuildType::Release, false, 24));
+        assert!(!should_separate_lib_dex(BuildType::Release, true, 24));
+    }
+
+    #[test]
+    fn sorts_and_packs_separate_dex_files_sequentially() {
+        let base = std::env::temp_dir().join("rbuild_test_sep_dex");
+        let _ = fs::remove_dir_all(&base);
+        let app_dir = base.join("app");
+        let lib_dir = base.join("lib");
+        let out_dir = base.join("out");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        fs::write(app_dir.join("classes.dex"), b"app1").unwrap();
+        fs::write(lib_dir.join("classes.dex"), b"lib1").unwrap();
+        fs::write(lib_dir.join("classes10.dex"), b"lib10").unwrap();
+        fs::write(lib_dir.join("classes2.dex"), b"lib2").unwrap();
+
+        let app_sorted = collect_sorted_dex_files(&app_dir).unwrap();
+        let lib_sorted = collect_sorted_dex_files(&lib_dir).unwrap();
+        assert_eq!(
+            lib_sorted
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["classes.dex", "classes2.dex", "classes10.dex"]
+        );
+
+        let count = assemble_separate_dex_dir(&app_sorted, &lib_sorted, &out_dir).unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(fs::read(out_dir.join("classes.dex")).unwrap(), b"app1");
+        assert_eq!(fs::read(out_dir.join("classes2.dex")).unwrap(), b"lib1");
+        assert_eq!(fs::read(out_dir.join("classes3.dex")).unwrap(), b"lib2");
+        assert_eq!(fs::read(out_dir.join("classes4.dex")).unwrap(), b"lib10");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extracts_deduplicated_r8_warnings_and_metadata_notice() {
+        let log = "\
+            Info: Some benign line\n\
+            Warning: An error occurred when parsing kotlin metadata. This normally happens...\n\
+            Warning: Resource 'META-INF/MANIFEST.MF' already exists.\n\
+            Warning: Resource 'META-INF/proguard/coroutines.pro' already exists.\n\
+            Warning: Missing class com.foo.Bar\n\
+            Warning: Missing class com.foo.Bar\n\
+            Info: Class A has malformed kotlin.metadata(): Provided Metadata instance has version 2.5.0, while maximum supported version is 2.4.0.\n\
+            Info: Class B has malformed kotlin.metadata(): Provided Metadata instance has version 2.5.0, while maximum supported version is 2.4.0.\n\
+            Warning in app.jar:Baz.class: unexpected attribute\n\
+        ";
+        let warns = extract_r8_warnings(log);
+        assert_eq!(
+            warns,
+            vec![
+                "r8: Warning: Missing class com.foo.Bar",
+                "r8: Warning in app.jar:Baz.class: unexpected attribute",
+                "r8: 2 duplicate META-INF resource warning(s) ignored",
+                "r8: 2 classes: Provided Metadata instance has version 2.5.0, while maximum supported version is 2.4.0.",
+            ]
+        );
+    }
+
+    #[test]
+    fn debug_keystore_lives_outside_out_dir_and_survives_clean() {
+        let base = std::env::temp_dir().join("rbuild_test_ks_outside_out");
+        let _ = fs::remove_dir_all(&base);
+        let out_dir = base.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let ks = debug_keystore_path(&base);
+        assert!(
+            !ks.starts_with(&out_dir),
+            "debug keystore must live outside out/: {}",
+            ks.display()
+        );
+        assert!(
+            !ks.starts_with(base.join(".rbuild-cache")),
+            "debug keystore must live outside .rbuild-cache/: {}",
+            ks.display()
+        );
+
+        let _ = fs::remove_dir_all(&out_dir);
+        assert!(!out_dir.exists());
+        assert_eq!(debug_keystore_path(&base), ks);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dex_class_manifest_detects_changed_removed_and_invalidated() {
+        let base = std::env::temp_dir().join("rbuild_test_dex_class_diff");
+        let _ = fs::remove_dir_all(&base);
+        let dex_dir = base.join("dex");
+        fs::create_dir_all(dex_dir.join("pkg")).unwrap();
+        fs::write(dex_dir.join("pkg/A.dex"), b"a").unwrap();
+        fs::write(dex_dir.join("pkg/B.dex"), b"b").unwrap();
+
+        let mut prev_classes = std::collections::BTreeMap::new();
+        prev_classes.insert("pkg/A.class".to_string(), "h1".to_string());
+        prev_classes.insert("pkg/B.class".to_string(), "h2".to_string());
+        prev_classes.insert("pkg/Old.class".to_string(), "h3".to_string());
+        let m = DexClassManifest {
+            bt_version: "36.0.0".to_string(),
+            min_sdk: 26,
+            build_type: "debug".to_string(),
+            cp_hash: "cp1".to_string(),
+            classes: prev_classes,
+        };
+        let parsed = DexClassManifest::parse(&m.serialize()).expect("parse manifest");
+
+        let mut next = std::collections::BTreeMap::new();
+        next.insert("pkg/A.class".to_string(), "h1".to_string()); // unchanged + A.dex exists
+        next.insert("pkg/B.class".to_string(), "h2_new".to_string()); // modified
+        next.insert("pkg/New.class".to_string(), "h4".to_string()); // added
+
+        let diff =
+            compute_dex_class_diff(Some(&parsed), "36.0.0", 26, "debug", "cp1", &next, &dex_dir);
+        assert!(diff.incremental_possible);
+        assert_eq!(diff.changed, vec!["pkg/B.class", "pkg/New.class"]);
+        assert_eq!(diff.removed, vec!["pkg/Old.class"]);
+
+        let cp_diff =
+            compute_dex_class_diff(Some(&parsed), "36.0.0", 26, "debug", "cp2", &next, &dex_dir);
+        assert!(!cp_diff.incremental_possible);
+        assert_eq!(
+            cp_diff.invalidated_reason.as_deref(),
+            Some("desugar classpath changed")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn release_build_refuses_debug_keystore_and_validates_signing() {
+        let base =
+            std::env::temp_dir().join(format!("rbuild_test_rel_sign_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let fake_ks = base.join("upload.jks");
+        fs::write(&fake_ks, b"dummy-ks").unwrap();
+
+        let tc = Toolchain {
+            sdk_root: base.clone(),
+            build_tools_dir: base.clone(),
+            build_tools_version: "37.0.0".to_string(),
+            platform_name: "android-37.0".to_string(),
+            android_jar: base.join("android.jar"),
+            aapt2: PathBuf::from("/bin/true"),
+            d8: PathBuf::from("/bin/true"),
+            d8_jar: None,
+            zipalign: PathBuf::from("/bin/true"),
+            apksigner: PathBuf::from("/bin/true"),
+            apksigner_jar: None,
+            java: PathBuf::from("java"),
+            javac: PathBuf::from("javac"),
+            jar: PathBuf::from("jar"),
+            jarsigner: PathBuf::from("jarsigner"),
+            keytool: PathBuf::from("keytool"),
+            kotlinc: PathBuf::from("kotlinc"),
+            kotlin_stdlib: base.join("kotlin-stdlib.jar"),
+            kotlin_compiler_jar: None,
+            compose_plugin: None,
+            serialization_plugin: None,
+            compiler_plugins: std::collections::BTreeMap::new(),
+            kotlinc_fingerprint: "2.5.0".to_string(),
+            ndk_dir: None,
+        };
+
+        let err =
+            resolve_signing_for_build(BuildType::Release, None, None, &tc, &base).unwrap_err();
+        assert!(
+            err.contains("cannot use the debug keystore"),
+            "unexpected error: {err}"
+        );
+
+        let store_var = format!("RBUILD_TEST_SIGN_STORE_{}", std::process::id());
+        let key_var = format!("RBUILD_TEST_SIGN_KEY_{}", std::process::id());
+        let cfg = SigningConfig {
+            store_file: fake_ks.clone(),
+            key_alias: "upload".to_string(),
+            store_password_env: store_var.clone(),
+            key_password_env: key_var.clone(),
+        };
+
+        // Release fails when env var is missing.
+        let err_env = resolve_signing_for_build(BuildType::Release, None, Some(&cfg), &tc, &base)
+            .unwrap_err();
+        assert!(err_env.contains(&store_var));
+
+        // Debug does not require release [signing] env vars unless --ks override is passed.
+        let dbg_override_err =
+            resolve_signing_for_build(BuildType::Debug, Some(&cfg), None, &tc, &base).unwrap_err();
+        assert!(dbg_override_err.contains(&store_var));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn packaging_exclude_glob_matches_exact_star_and_doublestar() {
+        assert!(matches_packaging_exclude(
+            "lib/x86/libunused.so",
+            "lib/x86/libunused.so"
+        ));
+        assert!(matches_packaging_exclude(
+            "lib/x86/libunused.so",
+            "/lib/x86/libunused.so"
+        ));
+        assert!(matches_packaging_exclude(
+            "lib/armeabi-v7a/libfoo.so",
+            "lib/armeabi-v7a/*.so"
+        ));
+        assert!(!matches_packaging_exclude(
+            "lib/armeabi-v7a/sub/libfoo.so",
+            "lib/armeabi-v7a/*.so"
+        ));
+        assert!(matches_packaging_exclude(
+            "assets/debug/sub/info.json",
+            "assets/debug/**"
+        ));
+        assert!(matches_packaging_exclude(
+            "assets/debug/top.txt",
+            "assets/debug/**"
+        ));
+        assert!(!matches_packaging_exclude(
+            "assets/release/top.txt",
+            "assets/debug/**"
+        ));
+        assert!(matches_packaging_exclude(
+            "assets/a/b/debug.txt",
+            "**/debug.txt"
+        ));
+        assert!(matches_packaging_exclude("debug.txt", "**/debug.txt"));
+        assert!(!matches_packaging_exclude(
+            "lib/arm64-v8a/libapp.so",
+            "lib/x86/*.so"
+        ));
+
+        let mut map = BTreeMap::new();
+        map.insert("lib/x86/libbad.so".to_string(), PathBuf::from("a"));
+        map.insert("lib/arm64-v8a/libgood.so".to_string(), PathBuf::from("b"));
+        map.insert("assets/debug/mock.json".to_string(), PathBuf::from("c"));
+        map.insert("assets/data.json".to_string(), PathBuf::from("d"));
+        filter_packaging_excludes(&mut map, &["lib/x86/*.so", "assets/debug/**"]);
+        let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["assets/data.json", "lib/arm64-v8a/libgood.so"]);
+    }
+
+    #[test]
+    fn resolve_custom_proguard_files_errors_when_missing_and_resolves_existing() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("rbuild-pg-test-{nanos}"));
+        fs::create_dir_all(base.join("rules")).unwrap();
+        let keep = base.join("rules/keep.pro");
+        fs::write(&keep, "-keep class demo.** { *; }\n").unwrap();
+
+        let make_mod = |files: Vec<String>| ModuleConfig {
+            name: "app".to_string(),
+            kind: ModuleKind::App,
+            target: crate::config::AppTarget::Phone,
+            package: "com.example.pg".to_string(),
+            namespace: "com.example.pg".to_string(),
+            min_sdk: 26,
+            target_sdk: 36,
+            compile_sdk: None,
+            build_tools: None,
+            jvm_target: None,
+            version_code: 1,
+            version_name: "1.0".to_string(),
+            compose: false,
+            serialization: false,
+            parcelize: false,
+            view_binding: false,
+            compiler_plugins: vec![],
+            plugin_args: vec![],
+            google_services: false,
+            google_services_json: None,
+            pre_build: vec![],
+            post_build: vec![],
+            bytecode_transforms: vec![],
+            deps: vec![],
+            external_deps: vec![],
+            debug_external_deps: vec![],
+            release_external_deps: vec![],
+            exclude: vec![],
+            proguard_files: files,
+            packaging_excludes: vec![],
+            ksp_deps: vec![],
+            ksp_args: vec![],
+            repos: vec![],
+            manifest: base.join("src/main/AndroidManifest.xml"),
+            res_dir: base.join("src/main/res"),
+            kotlin_dir: base.join("src/main/kotlin"),
+            java_dir: base.join("src/main/java"),
+            assets_dir: base.join("src/main/assets"),
+            jni_libs_dir: base.join("src/main/jniLibs"),
+            c_dir: base.join("src/main/cpp"),
+            rust_dir: base.join("src/main/rust"),
+            native_lib: "native-lib".to_string(),
+            abis: vec!["arm64-v8a".to_string()],
+            page_align_16k: true,
+            c_stl: crate::config::CppStl::Static,
+        };
+
+        let ok =
+            resolve_custom_proguard_files(&make_mod(vec!["rules/keep.pro".into()]), Some(&base))
+                .expect("existing proguard file resolves");
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].1, keep);
+
+        let err = resolve_custom_proguard_files(&make_mod(vec!["missing.pro".into()]), Some(&base))
+            .unwrap_err();
+        assert!(err.contains("missing.pro"), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

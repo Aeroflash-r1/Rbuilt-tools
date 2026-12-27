@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hello rbuild</string>
+    <string name="headline">Built with Rust</string>
+    <string name="subtitle">Zero Gradle · Pure Kotlin · Milestone 1</string>
+    <string name="tap_prompt">Tap to count</string>
+</resources>

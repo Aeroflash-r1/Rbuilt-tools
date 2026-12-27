@@ -1,0 +1,28 @@
+[workspace]
+name = "phone-wear-demo"
+
+[modules.core]
+type = "library"
+package = "dev.rbuild.core"
+min_sdk = 24
+target_sdk = 37
+
+[modules.phone]
+type = "app"
+target = "phone"
+package = "dev.rbuild.phone"
+min_sdk = 24
+target_sdk = 37
+version_code = 100
+version_name = "0.2.0"
+deps = ["core"]
+
+[modules.wear]
+type = "app"
+target = "wear"
+package = "dev.rbuild.wear"
+min_sdk = 30
+target_sdk = 37
+version_code = 200
+version_name = "0.2.0"
+deps = ["core"]

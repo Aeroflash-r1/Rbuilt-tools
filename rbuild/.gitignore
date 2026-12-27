@@ -1,0 +1,8 @@
+/target
+out/
+.rbuild-cache/
+*.apk
+*.aab
+*-mapping.txt
+last-error.log
+.DS_Store

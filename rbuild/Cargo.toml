@@ -1,0 +1,16 @@
+[package]
+name = "rbuild"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Lightweight pure-Rust Android & Wear OS build system (v1.0.0: init scaffolding, reproducible APKs/AABs, NDK/KSP/Compose/R8, Termux ARM64)"
+
+[[bin]]
+name = "rbuild"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,9 @@
+.DS_Store
+/rbuild/target/
+**/.rbuild-cache/
+**/out/
+*.apk
+*.aab
+*-mapping.txt
+last-error.log
+debug.keystore

@@ -1,0 +1,265 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-verify:
+    name: Build, Test & Verify Samples
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rbuild/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rbuild/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check code formatting
+        run: cargo fmt --manifest-path rbuild/Cargo.toml -- --check
+
+      - name: Run clippy
+        run: cargo clippy --manifest-path rbuild/Cargo.toml --all-targets -- -D warnings
+
+      - name: Set up Android SDK
+        run: |
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> $GITHUB_ENV
+          # Ensure platform android-36 and build-tools 36.0.0 are available
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
+          LATEST_BT=$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n1)
+          echo "$ANDROID_HOME/build-tools/$LATEST_BT" >> $GITHUB_PATH
+
+      - name: Install Kotlin 2.5.0
+        run: |
+          mkdir -p /opt/kt25
+          curl -fsSL https://github.com/JetBrains/kotlin/releases/download/v2.5.0/kotlin-compiler-2.5.0.zip -o /tmp/kotlinc.zip
+          unzip -q /tmp/kotlinc.zip -d /opt/kt25
+          echo "/opt/kt25/kotlinc/bin" >> $GITHUB_PATH
+
+      - name: Run cargo test (including Kotlin 2.5.0 IC correctness)
+        env:
+          RBUILD_REQUIRE_IC_TESTS: "1"
+        run: |
+          cargo test --manifest-path rbuild/Cargo.toml
+
+      - name: Build rbuild binary (release)
+        run: |
+          cargo build --release --manifest-path rbuild/Cargo.toml
+          echo "$PWD/rbuild/target/release" >> $GITHUB_PATH
+
+      - name: Run rbuild doctor
+        run: |
+          rbuild doctor
+
+      - name: Verify CLI help flags
+        run: |
+          rbuild --help >/dev/null
+          rbuild -h >/dev/null
+
+      - name: Build and verify sample-app
+        run: |
+          rbuild build rbuild/sample-app
+          APK="rbuild/sample-app/out/hello-rbuild-debug.apk"
+          test -f "$APK"
+          apksigner verify "$APK"
+          zipalign -c -P 16 -v 4 "$APK"
+          # Guard against silent DEX regressions (e.g. a stubbed Kotlin daemon).
+          unzip -p "$APK" 'classes*.dex' | grep -a -q 'Ldev/rbuild/hello/MainActivity;'
+
+      - name: Build and verify samples/phone-wear-workspace
+        run: |
+          rbuild build rbuild/samples/phone-wear-workspace --module phone
+          PHONE_APK="rbuild/samples/phone-wear-workspace/out/phone-debug.apk"
+          test -f "$PHONE_APK"
+          apksigner verify "$PHONE_APK"
+          zipalign -c -P 16 -v 4 "$PHONE_APK"
+          unzip -p "$PHONE_APK" 'classes*.dex' | grep -a -q 'Ldev/rbuild/phone/MainActivity;'
+
+          rbuild build rbuild/samples/phone-wear-workspace --module wear
+          WEAR_APK="rbuild/samples/phone-wear-workspace/out/wear-debug.apk"
+          test -f "$WEAR_APK"
+          apksigner verify "$WEAR_APK"
+          zipalign -c -P 16 -v 4 "$WEAR_APK"
+          unzip -p "$WEAR_APK" 'classes*.dex' | grep -a -q 'Ldev/rbuild/wear/WearActivity;'
+
+      - name: Build and verify samples/compose-m3-app (cold)
+        run: |
+          rbuild build rbuild/samples/compose-m3-app
+          COMPOSE_APK="rbuild/samples/compose-m3-app/out/compose-m3-demo-debug.apk"
+          test -f "$COMPOSE_APK"
+          apksigner verify "$COMPOSE_APK"
+          zipalign -c -P 16 -v 4 "$COMPOSE_APK"
+          unzip -p "$COMPOSE_APK" 'classes*.dex' | grep -a -q 'Ldev/rbuild/compose/MainActivity;'
+
+      - name: Verify incremental build on samples/compose-m3-app
+        run: |
+          F="rbuild/samples/compose-m3-app/src/main/kotlin/dev/rbuild/compose/MainActivity.kt"
+          sed -i 's/(zero Gradle)/(zero Gradle, CI edit)/' "$F"
+          grep -q 'zero Gradle, CI edit' "$F"
+          rbuild build rbuild/samples/compose-m3-app
+          COMPOSE_APK="rbuild/samples/compose-m3-app/out/compose-m3-demo-debug.apk"
+          test -f "$COMPOSE_APK"
+          apksigner verify "$COMPOSE_APK"
+          zipalign -c -P 16 -v 4 "$COMPOSE_APK"
+          unzip -p "$COMPOSE_APK" 'classes*.dex' | grep -a -q 'Ldev/rbuild/compose/MainActivity;'
+          unzip -p "$COMPOSE_APK" 'classes*.dex' | grep -a -q 'zero Gradle, CI edit'
+
+      - name: Verify release APK and AAB with temporary signing key
+        env:
+          STORE_PW: ci-password
+          KEY_PW: ci-password
+        run: |
+          KS="$RUNNER_TEMP/rbuild-ci.jks"
+          keytool -genkeypair -noprompt -keystore "$KS" -storepass "$STORE_PW" -keypass "$KEY_PW" -alias ci -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=rbuild CI"
+          REL_OUT="$RUNNER_TEMP/rbuild-release"
+          rbuild build rbuild/sample-app --release --out "$REL_OUT" --ks "$KS" --ks-alias ci --ks-pass-env STORE_PW --key-pass-env KEY_PW
+          REL_APK="$REL_OUT/hello-rbuild-release.apk"
+          test -f "$REL_APK"
+          apksigner verify "$REL_APK"
+          zipalign -c -P 16 -v 4 "$REL_APK"
+          unzip -p "$REL_APK" 'classes*.dex' | grep -a -q 'Ldev/rbuild/hello/MainActivity;'
+
+          AAB_OUT="$RUNNER_TEMP/rbuild-release-aab"
+          rbuild build rbuild/sample-app --release --bundle --out "$AAB_OUT" --ks "$KS" --ks-alias ci --ks-pass-env STORE_PW --key-pass-env KEY_PW
+          REL_AAB="$AAB_OUT/hello-rbuild-release.aab"
+          test -f "$REL_AAB"
+          unzip -l "$REL_AAB" | grep -q 'base/dex/classes.dex'
+          unzip -l "$REL_AAB" | grep -q 'base/manifest/AndroidManifest.xml'
+
+      - name: Verify import-gradle and offline deps
+        run: |
+          TMP="$RUNNER_TEMP/gradle-import-smoke"
+          mkdir -p "$TMP/app"
+          cat > "$TMP/settings.gradle.kts" <<'EOF'
+          rootProject.name = "smoke"
+          include(":app")
+          include(":benchmark")
+          EOF
+          cat > "$TMP/app/build.gradle.kts" <<'EOF'
+          plugins {
+              id("com.android.application")
+          }
+          android {
+              namespace = "com.example.smoke"
+              compileSdk = 36
+              defaultConfig {
+                  applicationId = "com.example.smoke"
+                  minSdk = 24
+                  targetSdk = 36
+                  testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+              }
+              buildFeatures {
+                  dataBinding = true
+              }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.15.0")
+              testImplementation("junit:junit:4.13.2")
+          }
+          EOF
+          NO_COLOR=1 rbuild import-gradle "$TMP" > "$RUNNER_TEMP/import-gradle.log"
+          test -f "$TMP/rbuild.toml"
+          grep -q 'package = "com.example.smoke"' "$TMP/rbuild.toml"
+          grep -q 'dataBinding' "$RUNNER_TEMP/import-gradle.log"
+          grep -q 'informational note' "$RUNNER_TEMP/import-gradle.log"
+          rbuild deps rbuild/samples/compose-m3-app --offline
+
+      - name: Verify concurrent builds are serialized safely
+        run: |
+          OUT="$RUNNER_TEMP/rbuild-concurrent"
+          rbuild build rbuild/sample-app --out "$OUT" > "$RUNNER_TEMP/build1.log" 2>&1 &
+          P1=$!
+          rbuild build rbuild/sample-app --out "$OUT" > "$RUNNER_TEMP/build2.log" 2>&1 &
+          P2=$!
+          wait "$P1"
+          wait "$P2"
+          test -f "$OUT/hello-rbuild-debug.apk"
+          apksigner verify "$OUT/hello-rbuild-debug.apk"
+
+      - name: Stop daemons
+        if: always()
+        run: |
+          rbuild daemon stop rbuild/sample-app || true
+          rbuild daemon stop rbuild/samples/phone-wear-workspace || true
+          rbuild daemon stop rbuild/samples/compose-m3-app || true
+
+      - name: Upload built APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: sample-apks
+          path: |
+            rbuild/sample-app/out/*.apk
+            rbuild/samples/phone-wear-workspace/out/*.apk
+            rbuild/samples/compose-m3-app/out/*.apk
+
+  arm64-cross-compile:
+    name: Cross-compile ARM64 (Termux/Linux musl)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ARM64 cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Set up Rust toolchain (aarch64-unknown-linux-musl)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rbuild/target/
+          key: ${{ runner.os }}-cargo-arm64-${{ hashFiles('rbuild/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-arm64-
+
+      - name: Build rbuild release binary for ARM64
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --manifest-path rbuild/Cargo.toml --target aarch64-unknown-linux-musl
+          ls -lh rbuild/target/aarch64-unknown-linux-musl/release/rbuild
+          file rbuild/target/aarch64-unknown-linux-musl/release/rbuild
+
+      - name: Upload ARM64 binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: rbuild-aarch64-musl
+          path: rbuild/target/aarch64-unknown-linux-musl/release/rbuild
+

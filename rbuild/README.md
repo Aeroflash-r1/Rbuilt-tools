@@ -85,10 +85,10 @@ compose_deps = ["androidx.activity:activity-compose:1.13.1", "androidx.compose.m
 
 Environment overrides: `RBUILD_KSP2_VERSION`, `RBUILD_JVM_TARGET`, `RBUILD_REPOS`.
 
-## Caching, memory, and concurrency
+## Caching and concurrency
 
 - **Shared cache**: Maven artifacts (`~/.cache/rbuild/m2`) and shared pre-dexed actions (`~/.cache/rbuild/actions`) are reused across projects. `rbuild clean --shared-cache` removes the whole shared cache. Automatic action-cache pruning keeps it under 2 GiB by default — tune with `RBUILD_SHARED_CACHE_MAX_MB` (`0` disables pruning).
-- **Memory tuning**: `RBUILD_JVM_HEAP` (for example `1536m`), `RBUILD_MAX_WORKERS`, and `RBUILD_DAEMON_IDLE_SECS` (default `600`).
+- **Runtime tuning**: `RBUILD_JVM_HEAP` (for example `1536m`), `RBUILD_MAX_WORKERS`, and `RBUILD_DAEMON_IDLE_SECS` (default `600`).
 - **Safe concurrency**: builds of the same output/variant, cache entry reads/writes, and daemon startup are serialized with OS-level advisory locks; daemon state files are written atomically with owner-only permissions.
 - **Remote CAS**: `--remote-cache <url>` / `RBUILD_REMOTE_CACHE` supports `RBUILD_REMOTE_CACHE_TOKEN` (sent as `Authorization: Bearer …`). Pulled entries are validated against a per-file SHA-256 manifest before being committed locally.
 - **Requires Rust 1.89+** to build (uses the standard library file-locking API).

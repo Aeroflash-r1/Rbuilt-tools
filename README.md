@@ -6,7 +6,7 @@ Pure-Rust Android & Wear OS build system for Linux and Termux ARM64 — build AP
 
 - Builds APKs and `.aab` bundles with Kotlin, Java, Jetpack Compose, KSP2, R8/resource shrinking, NDK, View Binding, and 16 KB page alignment.
 - Fast dependency resolution with Maven metadata, shared caches, warm Kotlin/D8 daemons, incremental Kotlin compilation, and content-addressed build caching.
-- Zero external Rust crates and a small (~1.9 MB) release binary, tuned for 4–6 GB Android devices.
+- Zero external Rust crates and a small (~1.9 MB) release binary.
 - Deterministic APK/ZIP output, parseable build summaries, prioritized warnings, and clear offline/remote cache support.
 
 ## Install (Termux)
@@ -42,8 +42,12 @@ rbuild test my-app                     # JVM unit tests
 
 ## Documentation
 
-Full command reference, `rbuild.toml` options, plugins/KSP, tool-version overrides, caching, memory tuning, and remote cache setup: [`rbuild/README.md`](rbuild/README.md).
+Full command reference, `rbuild.toml` options, plugins/KSP, tool-version overrides, caching, and remote cache setup: [`rbuild/README.md`](rbuild/README.md).
 
 ## Requirements
 
 Linux or Termux (aarch64), JDK 17+, `kotlinc`, Android SDK platform/build-tools, `curl`, and Rust 1.89+ to build from source.
+
+## License
+
+MIT © Aeroflash-r1. See [`LICENSE`](LICENSE).

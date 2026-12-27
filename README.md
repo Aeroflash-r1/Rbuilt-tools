@@ -46,6 +46,8 @@ rbuild update                          # install missing SDK tools and update ve
 
 Full command reference, `rbuild.toml` options, plugins/KSP, tool-version overrides, caching, and remote cache setup: [`rbuild/README.md`](rbuild/README.md).
 
+Plugin packs and the built-in plugin catalog: [`plugins/README.md`](plugins/README.md).
+
 ## Requirements
 
 Linux or Termux (aarch64), JDK 17+, `kotlinc`, Android SDK platform/build-tools, `curl`, and Rust 1.89+ to build from source.

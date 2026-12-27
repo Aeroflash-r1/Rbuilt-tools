@@ -1,0 +1,14 @@
+# Example rbuild plugin pack — enable in rbuild.toml with:
+#   compose = true
+#   compiler_plugins = ["compose-m3"]
+[plugin]
+id = "compose-m3"
+version = "1.0.0"
+description = "Adds Jetpack Compose Material 3 dependencies (pair with compose = true)"
+min_rbuild_version = "1.0.0"
+
+[dependencies]
+external_deps = [
+    "androidx.activity:activity-compose:1.13.1",
+    "androidx.compose.material3:material3:1.5.0",
+]

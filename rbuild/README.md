@@ -46,6 +46,8 @@ rbuild doctor                          # inspect SDK, JDK, kotlinc, R8, and plug
 
 ## Plugins & Extensions (`rbuild.toml`)
 
+A catalog of ready-to-use declarative plugin packs lives in [`../plugins/`](../plugins/README.md). Copy a pack into `<project>/plugins/` or set `RBUILD_PLUGINS_DIR=/path/to/Rbuilt-tools/plugins`.
+
 - **Built-in flags**: `compose = true`, `serialization = true`, `parcelize = true`, `google_services = true` (reads `google-services.json` -> `values/google_services.xml`).
 - **Bundled Kotlin compiler plugins (`kotlinc/lib`)**: `compose`, `serialization`, `parcelize`, `allopen`, `noarg`, `sam-with-receiver`, `atomicfu`, `lombok`, `assignment`, `power-assert`.
 - **Generic `-Xplugin=` plugins & args**:

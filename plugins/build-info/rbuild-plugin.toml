@@ -1,0 +1,11 @@
+# Example rbuild plugin pack — enable in rbuild.toml with:
+#   compiler_plugins = ["build-info"]
+[plugin]
+id = "build-info"
+version = "1.0.0"
+description = "Prints module, variant, application ID, and artifact info during builds"
+min_rbuild_version = "1.0.0"
+
+[hooks]
+pre_build = ["sh ${PLUGIN_DIR}/scripts/hook.sh pre"]
+post_build = ["sh ${PLUGIN_DIR}/scripts/hook.sh post"]

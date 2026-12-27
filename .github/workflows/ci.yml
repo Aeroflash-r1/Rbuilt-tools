@@ -90,6 +90,13 @@ jobs:
           grep -q 'Android SDK' "$RUNNER_TEMP/update-check.log"
           grep -q 'Version defaults' "$RUNNER_TEMP/update-check.log"
 
+      - name: Verify repository plugin packs
+        run: |
+          NO_COLOR=1 RBUILD_PLUGINS_DIR="$PWD/plugins" rbuild plugins rbuild/sample-app > "$RUNNER_TEMP/plugins.log"
+          cat "$RUNNER_TEMP/plugins.log"
+          grep -q '\[ok\] build-info' "$RUNNER_TEMP/plugins.log"
+          grep -q '\[ok\] compose-m3' "$RUNNER_TEMP/plugins.log"
+
       - name: Build and verify sample-app
         run: |
           rbuild build rbuild/sample-app

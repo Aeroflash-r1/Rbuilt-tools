@@ -1971,7 +1971,7 @@ fn build_workspace_target_inner(
     let aapt_pg_rules = link_dir.join("aapt_rules.pro");
     {
         let mut h = Sha256::new();
-        h.update(b"stage=aapt2-link-v3\0");
+        h.update(b"stage=aapt2-link-v4\0");
         h.update(if opts.bundle { b"proto=1" } else { b"proto=0" });
         h.update(toolchain.build_tools_version.as_bytes());
         h.update(toolchain.platform_name.as_bytes());
@@ -2004,6 +2004,7 @@ fn build_workspace_target_inner(
             fs::create_dir_all(&link_gen).map_err(|e| format!("mkdir failed: {e}"))?;
             let mut cmd = Command::new(&toolchain.aapt2);
             cmd.arg("link")
+                .arg("--non-final-ids")
                 .arg("-o")
                 .arg(&base_apk)
                 .arg("-I")
@@ -2080,7 +2081,11 @@ fn build_workspace_target_inner(
             fs::write(&argfile, lines.join("\n"))
                 .map_err(|e| format!("failed to write javac argfile: {e}"))?;
             let mut cmd = Command::new(&toolchain.javac);
-            cmd.arg("--release")
+            cmd.arg("-J-XX:TieredStopAtLevel=1")
+                .arg("-J-XX:+UseSerialGC")
+                .arg("-proc:none")
+                .arg("-nowarn")
+                .arg("--release")
                 .arg(target_module.effective_jvm_target())
                 .arg("-classpath")
                 .arg(&toolchain.android_jar)
@@ -2645,7 +2650,7 @@ fn build_workspace_target_inner(
             + custom_pg_files.len();
 
         let mut h = Sha256::new();
-        h.update(b"stage=r8-v5\0");
+        h.update(b"stage=r8-v6\0");
         h.update(if opts.bundle { b"aab=1" } else { b"aab=0" });
         h.update(toolchain.build_tools_version.as_bytes());
         h.update(toolchain.platform_name.as_bytes());
@@ -4173,6 +4178,284 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("missing.pro"), "unexpected error: {err}");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn apk_ttf_entries(apk: &Path) -> Vec<(String, String)> {
+        let out = Command::new("unzip")
+            .arg("-Z1")
+            .arg(apk)
+            .output()
+            .expect("unzip -Z1");
+        assert!(
+            out.status.success(),
+            "unzip -Z1 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| l.ends_with(".ttf"))
+            .map(str::to_string)
+            .collect();
+        names.sort();
+        names
+            .into_iter()
+            .map(|name| {
+                let data = Command::new("unzip")
+                    .arg("-p")
+                    .arg(apk)
+                    .arg(&name)
+                    .output()
+                    .expect("unzip -p");
+                assert!(
+                    data.status.success(),
+                    "unzip -p {name} failed: {}",
+                    String::from_utf8_lossy(&data.stderr)
+                );
+                (name, sha256_bytes(&data.stdout))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn font_resources_survive_r8_resource_shrinking() {
+        let Ok(tc) = crate::config::discover_toolchain(&crate::config::CliOverrides::default())
+        else {
+            if std::env::var_os("RBUILD_REQUIRE_IC_TESTS").is_some() {
+                panic!(
+                    "toolchain not found while RBUILD_REQUIRE_IC_TESTS is set (font shrink test)"
+                );
+            }
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base =
+            std::env::temp_dir().join(format!("rbuild_font_shrink_{}_{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj = base.join("project");
+        fs::create_dir_all(proj.join("src/main/res/font")).unwrap();
+        fs::create_dir_all(proj.join("src/main/res/values")).unwrap();
+        fs::create_dir_all(proj.join("src/main/kotlin/com/example/fonttest")).unwrap();
+
+        let font_a = b"FONT_A_UNIQUE_BYTES_0123456789".to_vec();
+        let font_b = b"FONT_B_UNIQUE_BYTES_abcdefghij".to_vec();
+        let font_unused = b"FONT_UNUSED_UNIQUE_BYTES_XYZ".to_vec();
+        let hash_a = sha256_bytes(&font_a);
+        let hash_b = sha256_bytes(&font_b);
+        let hash_unused = sha256_bytes(&font_unused);
+        fs::write(proj.join("src/main/res/font/font_a.ttf"), &font_a).unwrap();
+        fs::write(proj.join("src/main/res/font/font_b.ttf"), &font_b).unwrap();
+        fs::write(proj.join("src/main/res/font/font_unused.ttf"), &font_unused).unwrap();
+        fs::write(
+            proj.join("src/main/res/values/strings.xml"),
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<resources><string name="app_name">Font Test</string></resources>
+"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("src/main/AndroidManifest.xml"),
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.fonttest">
+    <application android:label="@string/app_name">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("src/main/kotlin/com/example/fonttest/MainActivity.kt"),
+            r#"package com.example.fonttest
+
+import android.app.Activity
+import android.os.Bundle
+
+class MainActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val a = R.font.font_a
+        val b = R.font.font_b
+        title = "$a $b"
+    }
+}
+"#,
+        )
+        .unwrap();
+        let toml = r#"[workspace]
+name = "fonttest"
+
+[modules.app]
+type = "app"
+target = "phone"
+path = "."
+package = "com.example.fonttest"
+min_sdk = 26
+target_sdk = 36
+version_code = 1
+version_name = "1.0"
+compose = false
+manifest = "src/main/AndroidManifest.xml"
+res_dir = "src/main/res"
+kotlin_dir = "src/main/kotlin"
+java_dir = "src/main/java"
+
+[build_types.minified]
+base = "debug"
+shrink = true
+"#;
+        let ws = crate::config::parse_workspace_toml(toml, &proj, Path::new("rbuild.toml"))
+            .expect("parse font fixture");
+
+        let ks = base.join("font-test.jks");
+        let ks_out = Command::new(&tc.keytool)
+            .args(["-genkeypair", "-noprompt", "-keystore"])
+            .arg(&ks)
+            .args([
+                "-storepass",
+                "android",
+                "-keypass",
+                "android",
+                "-alias",
+                "androiddebugkey",
+                "-keyalg",
+                "RSA",
+                "-keysize",
+                "2048",
+                "-validity",
+                "10000",
+                "-dname",
+                "CN=rbuild font test",
+            ])
+            .output()
+            .expect("keytool");
+        assert!(
+            ks_out.status.success(),
+            "keytool failed: {}",
+            String::from_utf8_lossy(&ks_out.stderr)
+        );
+
+        let store_env = format!("RBUILD_FONT_TEST_STORE_{}", std::process::id());
+        let key_env = format!("RBUILD_FONT_TEST_KEY_{}", std::process::id());
+        std::env::set_var(&store_env, "android");
+        std::env::set_var(&key_env, "android");
+        let signing = SigningConfig {
+            store_file: ks,
+            key_alias: "androiddebugkey".to_string(),
+            store_password_env: store_env.clone(),
+            key_password_env: key_env.clone(),
+        };
+
+        let cas_root = base.join("cas");
+        let cas = CasCache::new(cas_root.clone(), true);
+        let out_dir = base.join("out");
+
+        let debug_opts = BuildOptions {
+            build_type: BuildType::Debug,
+            build_type_name: Some("debug"),
+            flavor: None,
+            bundle: false,
+            shrink: false,
+            use_daemon: true,
+            offline: false,
+            signing_override: Some(&signing),
+            compose_reports_dir: None,
+        };
+        let debug_res = build_workspace_target(&ws, &proj, "app", debug_opts, &tc, &cas, &out_dir)
+            .expect("debug fixture build");
+        let debug_fonts = apk_ttf_entries(&debug_res.artifact_path);
+        assert_eq!(
+            debug_fonts.len(),
+            3,
+            "debug APK must keep all fonts, got {debug_fonts:?}"
+        );
+        for expected in [&hash_a, &hash_b, &hash_unused] {
+            assert!(
+                debug_fonts.iter().any(|(_, h)| h == expected),
+                "debug APK missing font hash {expected}"
+            );
+        }
+
+        let min_opts = BuildOptions {
+            build_type: BuildType::Debug,
+            build_type_name: Some("minified"),
+            flavor: None,
+            bundle: false,
+            shrink: true,
+            use_daemon: true,
+            offline: false,
+            signing_override: Some(&signing),
+            compose_reports_dir: None,
+        };
+        let min_res = build_workspace_target(&ws, &proj, "app", min_opts, &tc, &cas, &out_dir)
+            .expect("minified fixture build");
+        let min_fonts = apk_ttf_entries(&min_res.artifact_path);
+        assert!(
+            min_fonts.iter().any(|(_, h)| h == &hash_a),
+            "referenced font_a was removed by resource shrinking: {min_fonts:?}"
+        );
+        assert!(
+            min_fonts.iter().any(|(_, h)| h == &hash_b),
+            "referenced font_b was removed by resource shrinking: {min_fonts:?}"
+        );
+        assert!(
+            !min_fonts.iter().any(|(_, h)| h == &hash_unused),
+            "unreferenced font_unused must be removed by resource shrinking: {min_fonts:?}"
+        );
+        let path_a = min_fonts
+            .iter()
+            .find(|(_, h)| h == &hash_a)
+            .map(|(n, _)| n.as_str())
+            .unwrap();
+        assert_ne!(
+            path_a, "res/font/font_a.ttf",
+            "expected optimized APK to shorten font resource path"
+        );
+
+        let saved_pt = base.join("first-minified.apk");
+        fs::copy(&min_res.artifact_path, &saved_pt).unwrap();
+        let min_res_cached =
+            build_workspace_target(&ws, &proj, "app", min_opts, &tc, &cas, &out_dir)
+                .expect("cached minified fixture build");
+        assert!(
+            min_res_cached
+                .stages
+                .iter()
+                .any(|s| s.label.starts_with("r8 shrink") && s.cache_hit),
+            "expected cached R8 stage on unchanged minified build"
+        );
+        let cached_fonts = apk_ttf_entries(&min_res_cached.artifact_path);
+        assert_eq!(
+            min_fonts, cached_fonts,
+            "cached minified build changed font resources"
+        );
+
+        let nocache_cas = CasCache::new(base.join("cas-nocache"), false);
+        let nocache_out = base.join("out-nocache");
+        let min_res_nocache =
+            build_workspace_target(&ws, &proj, "app", min_opts, &tc, &nocache_cas, &nocache_out)
+                .expect("non-cached minified fixture build");
+        let nocache_fonts = apk_ttf_entries(&min_res_nocache.artifact_path);
+        assert_eq!(
+            min_fonts, nocache_fonts,
+            "cached and non-cached minified builds differ"
+        );
+
+        let _ = crate::kt_daemon::stop_daemon(&cas_root);
+        let _ = crate::d8_batch::stop_d8_daemon(&cas_root);
+        let _ = crate::kt_daemon::stop_daemon(&base.join("cas-nocache"));
+        let _ = crate::d8_batch::stop_d8_daemon(&base.join("cas-nocache"));
+        std::env::remove_var(&store_env);
+        std::env::remove_var(&key_env);
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -31,6 +31,7 @@ rbuild init my-app --phone --compose   # scaffold a project
 rbuild build my-app                    # debug APK
 rbuild build my-app --release          # release APK (R8)
 rbuild build my-app --release --bundle # release App Bundle (.aab)
+rbuild build my-app --profile          # per-stage/category timings and memory profile
 rbuild test my-app                     # JVM unit tests
 rbuild update --check                  # check newer Android SDK / KSP / Compose defaults
 rbuild update                          # install missing SDK tools and update versions.toml

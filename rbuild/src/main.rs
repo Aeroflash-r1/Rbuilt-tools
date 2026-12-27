@@ -94,6 +94,7 @@ struct CliArgs {
     ks_pass_env: Option<String>,
     key_pass_env: Option<String>,
     json_output: bool,
+    profile: bool,
     overrides: CliOverrides,
 }
 
@@ -246,6 +247,10 @@ fn print_usage() {
             "Emit Compose compiler stability reports",
         ),
         ("--timings <path>", "Write Chrome Trace Event JSON profile"),
+        (
+            "--profile",
+            "Print per-stage/category timings, cache hits, and memory metrics",
+        ),
         ("--out <dir>", "Override output directory (default: ./out)"),
         (
             "--check",
@@ -344,6 +349,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut ks_pass_env = None;
     let mut key_pass_env = None;
     let mut json_output = false;
+    let mut profile = false;
     let mut overrides = CliOverrides::default();
     let mut positional_taken = false;
 
@@ -416,6 +422,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             "--test" => run_tests = true,
             "--install" => do_install = true,
             "--json" => json_output = true,
+            "--profile" => profile = true,
             "--cache" => {}
             "--shared-cache" => clean_shared_cache = true,
             "--check" => update_check = true,
@@ -531,6 +538,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                     ks_pass_env,
                     key_pass_env,
                     json_output,
+                    profile,
                     overrides,
                 });
             }
@@ -587,6 +595,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         ks_pass_env,
         key_pass_env,
         json_output,
+        profile,
         overrides,
     })
 }
@@ -676,8 +685,9 @@ fn print_build_summary(
     _variant_label: &str,
     _opts: BuildOptions<'_>,
     _tc: &Toolchain,
-    _cas: &CasCache,
+    cas: &CasCache,
     res: &BuildResult,
+    profile: bool,
 ) {
     let hits = res.stages.iter().filter(|s| s.cache_hit).count();
     ui::print_warnings(&res.warnings);
@@ -712,6 +722,9 @@ fn print_build_summary(
         &res.application_id,
         slowest_stage(&res.stages),
     );
+    if profile {
+        timings::print_build_profile(res, cas.root());
+    }
     if let Ok(freed) = cas::prune_shared_cache() {
         if freed > 0 {
             let st = ui::Style::stderr();
@@ -1644,6 +1657,7 @@ fn run() -> Result<(), String> {
                                             &tc,
                                             &cas,
                                             &res,
+                                            cli.profile,
                                         );
                                         if let Some(ref tp) = cli.timings_path {
                                             if let Err(e) = write_chrome_trace(
@@ -1764,7 +1778,7 @@ fn run() -> Result<(), String> {
                     &cas,
                     &out_dir,
                 )?;
-                print_build_summary(&target_name, &vlabel, opts, &tc, &cas, &res);
+                print_build_summary(&target_name, &vlabel, opts, &tc, &cas, &res, cli.profile);
                 if let Some(ref tp) = cli.timings_path {
                     write_chrome_trace(tp, &target_name, &vlabel, &res.stages)?;
                     println!("  timings: {}", tp.display());

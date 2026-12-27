@@ -40,6 +40,7 @@ rbuild plugins my-app                  # list plugins & run compatibility checks
 rbuild build my-app                    # debug APK (incremental D8 + warm daemons)
 rbuild build my-app --release          # release APK (R8 code + resource shrinking)
 rbuild build my-app --release --bundle # release App Bundle (.aab)
+rbuild build my-app --profile          # print per-stage/category timings, cache hits, and memory
 rbuild test my-app                     # run JUnit unit tests
 rbuild doctor                          # inspect SDK, JDK, kotlinc, R8, and plugins
 ```

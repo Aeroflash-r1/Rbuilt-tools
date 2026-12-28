@@ -293,11 +293,12 @@ fn read_capped_output<R: Read + Send + 'static>(
     })
 }
 
-fn run_cmd_logged(
+/// Runs `cmd` capturing stdout+stderr (each capped at `MAX_CMD_OUTPUT_BYTES`),
+/// returning the exit status and combined output without formatting failures.
+fn run_cmd_captured(
     label: &str,
     cmd: &mut Command,
-    out_dir: Option<&Path>,
-) -> Result<String, String> {
+) -> Result<(std::process::ExitStatus, String), String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -327,6 +328,15 @@ fn run_cmd_logged(
             "\n... ({label} stderr truncated after {MAX_CMD_OUTPUT_BYTES} of {stderr_total} bytes)\n"
         ));
     }
+    Ok((status, combined))
+}
+
+fn run_cmd_logged(
+    label: &str,
+    cmd: &mut Command,
+    out_dir: Option<&Path>,
+) -> Result<String, String> {
+    let (status, combined) = run_cmd_captured(label, cmd)?;
     if !status.success() {
         return Err(format_command_failure(
             label,
@@ -336,6 +346,21 @@ fn run_cmd_logged(
         ));
     }
     Ok(combined)
+}
+
+/// Extracts the option name from R8's `Unknown option: --flag` error output,
+/// used to detect CLI flag drift after an R8 upgrade.
+fn r8_unknown_option(raw_output: &str) -> Option<String> {
+    for line in raw_output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Unknown option:") {
+            let flag = rest.trim();
+            if !flag.is_empty() {
+                return Some(flag.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn r8_supports_android_resources(
@@ -2972,56 +2997,110 @@ fn build_workspace_target_inner(
                 run_cmd_logged("aapt2 convert (proto)", &mut conv_in, Some(out_dir))?;
             }
 
-            let mut cmd = Command::new(&toolchain.java);
-            cmd.arg(jvm_heap_arg_for(JvmHeapProfile::R8))
-                .arg("-cp")
-                .arg(d8_jar)
-                .arg("com.android.tools.r8.R8")
-                .arg("--release")
-                .arg("--min-api")
-                .arg(target_module.min_sdk.to_string())
-                .arg("--lib")
-                .arg(&toolchain.android_jar)
-                .arg("--output")
-                .arg(&r8_dex_dir)
-                .arg("--pg-map-output")
-                .arg(&r8_map_file)
-                .arg("--pg-conf")
-                .arg(&baseline_pg);
-            if use_r8_res {
-                cmd.arg("--android-resources")
-                    .arg(&proto_in)
-                    .arg(&proto_out);
-            }
-            if aapt_pg_rules.is_file() {
-                cmd.arg("--pg-conf").arg(&aapt_pg_rules);
-            }
-            for pg in &aar_proguard_files {
-                cmd.arg("--pg-conf").arg(pg);
-            }
-            for (_, pg) in &ksp_proguard_files {
-                cmd.arg("--pg-conf").arg(pg);
-            }
-            if let Some(ref apg) = app_pg {
-                cmd.arg("--pg-conf").arg(apg);
-            }
-            for (_, cpg) in &custom_pg_files {
-                cmd.arg("--pg-conf").arg(cpg);
-            }
-            for cf in &all_class_files {
-                cmd.arg(cf);
-            }
-            for j in &dep_jars {
-                cmd.arg(j);
-            }
-            for j in &extra_runtime_jars {
-                cmd.arg(j);
-            }
-            cmd.arg(&toolchain.kotlin_stdlib);
-            let r8_out = run_cmd_logged("r8", &mut cmd, Some(out_dir))?;
+            let build_r8_args = |use_map: bool, use_res: bool| -> Vec<String> {
+                let mut args: Vec<String> = vec![
+                    jvm_heap_arg_for(JvmHeapProfile::R8),
+                    "-cp".to_string(),
+                    d8_jar.display().to_string(),
+                    "com.android.tools.r8.R8".to_string(),
+                    "--release".to_string(),
+                    "--min-api".to_string(),
+                    target_module.min_sdk.to_string(),
+                    "--lib".to_string(),
+                    toolchain.android_jar.display().to_string(),
+                    "--output".to_string(),
+                    r8_dex_dir.display().to_string(),
+                ];
+                if use_map {
+                    args.push("--pg-map-output".to_string());
+                    args.push(r8_map_file.display().to_string());
+                }
+                args.push("--pg-conf".to_string());
+                args.push(baseline_pg.display().to_string());
+                if use_res {
+                    args.push("--android-resources".to_string());
+                    args.push(proto_in.display().to_string());
+                    args.push(proto_out.display().to_string());
+                }
+                if aapt_pg_rules.is_file() {
+                    args.push("--pg-conf".to_string());
+                    args.push(aapt_pg_rules.display().to_string());
+                }
+                for pg in &aar_proguard_files {
+                    args.push("--pg-conf".to_string());
+                    args.push(pg.display().to_string());
+                }
+                for (_, pg) in &ksp_proguard_files {
+                    args.push("--pg-conf".to_string());
+                    args.push(pg.display().to_string());
+                }
+                if let Some(ref apg) = app_pg {
+                    args.push("--pg-conf".to_string());
+                    args.push(apg.display().to_string());
+                }
+                for (_, cpg) in &custom_pg_files {
+                    args.push("--pg-conf".to_string());
+                    args.push(cpg.display().to_string());
+                }
+                for cf in &all_class_files {
+                    args.push(cf.display().to_string());
+                }
+                for j in &dep_jars {
+                    args.push(j.display().to_string());
+                }
+                for j in &extra_runtime_jars {
+                    args.push(j.display().to_string());
+                }
+                args.push(toolchain.kotlin_stdlib.display().to_string());
+                args
+            };
+            // Retries without optional R8 CLI flags if an upstream R8 rejects
+            // them as unknown options (CLI drift after a toolchain update).
+            let mut effective_r8_res = use_r8_res;
+            let mut effective_r8_map = true;
+            let r8_out = loop {
+                let mut cmd = Command::new(&toolchain.java);
+                cmd.args(build_r8_args(effective_r8_map, effective_r8_res));
+                match run_cmd_captured("r8", &mut cmd)? {
+                    (status, output) if status.success() => break output,
+                    (status, output) => {
+                        let unknown = r8_unknown_option(&output).map(|f| f.to_ascii_lowercase());
+                        let drop_res =
+                            effective_r8_res && unknown.as_deref() == Some("--android-resources");
+                        let drop_map =
+                            effective_r8_map && unknown.as_deref() == Some("--pg-map-output");
+                        if !drop_res && !drop_map {
+                            return Err(format_command_failure(
+                                "r8",
+                                &status.to_string(),
+                                &output,
+                                Some(out_dir),
+                            ));
+                        }
+                        if drop_res {
+                            warnings.push(
+                                "r8: this R8 rejected --android-resources; retrying without resource shrinking"
+                                    .to_string(),
+                            );
+                            effective_r8_res = false;
+                            let _ = fs::remove_file(&proto_out);
+                        }
+                        if drop_map {
+                            warnings.push(
+                                "r8: this R8 rejected --pg-map-output; retrying without mapping output"
+                                    .to_string(),
+                            );
+                            effective_r8_map = false;
+                        }
+                        let _ = fs::remove_dir_all(&r8_dex_dir);
+                        fs::create_dir_all(&r8_dex_dir)
+                            .map_err(|e| format!("mkdir failed: {e}"))?;
+                    }
+                }
+            };
             warnings.extend(extract_r8_warnings(&r8_out));
 
-            if use_r8_res && !opts.bundle && proto_out.is_file() {
+            if effective_r8_res && !opts.bundle && proto_out.is_file() {
                 let mut conv_out = Command::new(&toolchain.aapt2);
                 conv_out
                     .arg("convert")
@@ -3081,7 +3160,7 @@ fn build_workspace_target_inner(
                     let _ = fs::remove_file(&r8_shrunk_apk);
                 }
                 warnings.push(format!(
-                    "r8: build-tools {} lacks --android-resources; use build-tools 36+ for dead resource shrinking",
+                    "r8: build-tools {} R8 did not apply --android-resources (missing or rejected); resource shrinking skipped",
                     toolchain.build_tools_version
                 ));
             }
@@ -4147,6 +4226,7 @@ fn match_single_segment(text: &str, pat: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, Write};
 
     #[test]
     fn separates_lib_dex_only_for_debug_min_sdk_21_plus() {
@@ -4239,6 +4319,174 @@ mod tests {
         let _ = fs::remove_dir_all(&out_dir);
         assert!(!out_dir.exists());
         assert_eq!(debug_keystore_path(&base), ks);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r8_unknown_option_is_detected() {
+        let raw =
+            "Error in Command line:\nUnknown option: --android-resources\nCompilation failed\n";
+        assert_eq!(
+            r8_unknown_option(raw).as_deref(),
+            Some("--android-resources")
+        );
+        assert_eq!(
+            r8_unknown_option("Unknown option: --pg-map-output").as_deref(),
+            Some("--pg-map-output")
+        );
+        assert_eq!(r8_unknown_option("Error: bad input"), None);
+        assert_eq!(r8_unknown_option(""), None);
+    }
+
+    #[test]
+    fn kotlin_daemon_protocol_error_falls_back_to_kotlinc_cli() {
+        let base = std::env::temp_dir().join(format!("rbuild_kt_fallback_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cli_log = base.join("kotlinc-args.log");
+        let fake_kotlinc = base.join("fake-kotlinc.sh");
+        fs::write(
+            &fake_kotlinc,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+                cli_log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_kotlinc, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Fake daemon: PING succeeds, every compile request gets a bogus reply.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake daemon");
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let daemon_handle = thread::spawn(move || {
+            for _ in 0..64 {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut writer = match stream.try_clone() {
+                            Ok(s) => s,
+                            Err(_) => continue,
+                        };
+                        let mut reader = std::io::BufReader::new(stream);
+                        let mut token_line = String::new();
+                        if reader.read_line(&mut token_line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let mut cmd = String::new();
+                        if reader.read_line(&mut cmd).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let reply = if cmd.trim() == "PING" {
+                            format!("OK\n{}\n", std::process::id())
+                        } else {
+                            "GARBAGE\n".to_string()
+                        };
+                        let _ = writer.write_all(reply.as_bytes());
+                        let _ = writer.flush();
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let cache_root = base.join("cache");
+        let worker_dir = cache_root.join("worker");
+        fs::create_dir_all(&worker_dir).unwrap();
+        fs::write(
+            worker_dir.join("kt-daemon.state"),
+            format!("{port}\n{}\ntok\nfp-test\nproto=6\n", std::process::id()),
+        )
+        .unwrap();
+
+        let tc = Toolchain {
+            sdk_root: base.clone(),
+            build_tools_version: "36.0.0".to_string(),
+            build_tools_dir: base.clone(),
+            platform_name: "android-36".to_string(),
+            android_jar: base.join("android.jar"),
+            aapt2: PathBuf::from("/bin/false"),
+            d8: PathBuf::from("/bin/false"),
+            d8_jar: None,
+            zipalign: PathBuf::from("/bin/false"),
+            apksigner: PathBuf::from("/bin/false"),
+            apksigner_jar: None,
+            java: PathBuf::from("/bin/false"),
+            javac: PathBuf::from("/bin/false"),
+            jar: PathBuf::from("/bin/false"),
+            jarsigner: PathBuf::from("/bin/false"),
+            keytool: PathBuf::from("/bin/false"),
+            kotlinc: fake_kotlinc.clone(),
+            kotlin_stdlib: base.join("kotlin-stdlib.jar"),
+            kotlin_compiler_jar: Some(base.join("kotlin-compiler.jar")),
+            compose_plugin: None,
+            serialization_plugin: None,
+            compiler_plugins: std::collections::BTreeMap::new(),
+            kotlinc_fingerprint: "fp-test".to_string(),
+            ndk_dir: None,
+        };
+
+        let st = crate::kt_daemon::daemon_status(&cache_root);
+        assert!(st.is_some(), "fake kt daemon must answer PING");
+
+        let src = base.join("Main.kt");
+        fs::write(&src, "fun main() {}").unwrap();
+        let out_classes = base.join("classes");
+        // `run_kotlinc_maybe_ic` uses `cas.root()` as the daemon cache root.
+        let cas = CasCache::new(cache_root.clone(), true);
+        let flags = vec!["-jvm-target".to_string(), "11".to_string()];
+        let mut warnings = Vec::new();
+        let info = run_kotlinc_maybe_ic(
+            "kotlinc :test",
+            "target-id",
+            &base,
+            &out_classes,
+            std::slice::from_ref(&src),
+            &flags,
+            "cp",
+            "fl",
+            &tc,
+            &cas,
+            true,
+            true,
+            None,
+            &mut warnings,
+            None,
+        )
+        .expect("daemon protocol failure must fall back to kotlinc CLI");
+        assert!(!info.used_daemon);
+        assert!(!info.used_ic);
+        assert!(
+            warnings.iter().any(|w| {
+                w.contains("incremental Kotlin unavailable") && w.contains("daemon protocol error")
+            }),
+            "expected IC daemon fallback warning, got {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("fell back to kotlinc CLI")),
+            "expected kotlinc CLI fallback warning, got {warnings:?}"
+        );
+        let logged = fs::read_to_string(&cli_log).expect("kotlinc CLI must have been invoked");
+        assert!(logged.contains("-jvm-target"), "{logged}");
+        assert!(logged.contains("Main.kt"), "{logged}");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = daemon_handle.join();
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -107,6 +107,19 @@ jobs:
           # Guard against silent DEX regressions (e.g. a stubbed Kotlin daemon).
           unzip -p "$APK" 'classes*.dex' | grep -a -q 'Ldev/rbuild/hello/MainActivity;'
 
+      - name: Verify no-daemon CLI fallback path
+        run: |
+          NODAEMON_OUT="$RUNNER_TEMP/rbuild-nodaemon-out"
+          NODAEMON_CACHE="$RUNNER_TEMP/rbuild-nodaemon-cache"
+          rbuild build rbuild/sample-app --no-daemon --out "$NODAEMON_OUT" --cache-dir "$NODAEMON_CACHE"
+          APK="$NODAEMON_OUT/hello-rbuild-debug.apk"
+          test -f "$APK"
+          apksigner verify "$APK"
+          zipalign -c -P 16 -v 4 "$APK"
+          unzip -p "$APK" 'classes*.dex' | grep -a -q 'Ldev/rbuild/hello/MainActivity;'
+          test ! -f "$NODAEMON_CACHE/worker/kt-daemon.state"
+          test ! -f "$NODAEMON_CACHE/worker/d8-daemon.state"
+
       - name: Build and verify samples/phone-wear-workspace
         run: |
           rbuild build rbuild/samples/phone-wear-workspace --module phone

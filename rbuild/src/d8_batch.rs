@@ -808,18 +808,29 @@ pub fn run_d8_batch(
         fs::write(&jobs_file, tsv)
             .map_err(|e| format!("failed to write {}: {e}", jobs_file.display()))?;
 
-        if let Ok(state) = ensure_d8_daemon_running(toolchain, &abs_cache_root) {
-            let abs_android_jar = absolutize_path(&toolchain.android_jar);
-            let req = format!(
-                "{}\nBATCH\n{}\n{}\n{}\n{}\n",
-                state.token,
-                min_sdk,
-                build_type.as_str(),
-                jobs_file.display(),
-                abs_android_jar.display()
-            );
-            send_daemon_request_with_progress(&state, &req, progress)?;
-            return Ok(true);
+        match ensure_d8_daemon_running(toolchain, &abs_cache_root) {
+            Ok(state) => {
+                let abs_android_jar = absolutize_path(&toolchain.android_jar);
+                let req = format!(
+                    "{}\nBATCH\n{}\n{}\n{}\n{}\n",
+                    state.token,
+                    min_sdk,
+                    build_type.as_str(),
+                    jobs_file.display(),
+                    abs_android_jar.display()
+                );
+                match send_daemon_request_with_progress(&state, &req, progress) {
+                    Ok(_) => return Ok(true),
+                    Err(err) => {
+                        eprintln!(
+                            "warning: D8 daemon batch failed ({err}); falling back to d8 CLI"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("warning: D8 daemon unavailable ({err}); falling back to d8 CLI");
+            }
         }
     }
 
@@ -913,32 +924,43 @@ fn run_d8_dex_inner(req_cfg: D8DexRequest<'_>, per_class: bool) -> Result<bool, 
     {
         let abs_cache_root = absolutize_path(req_cfg.cache_root);
         let abs_out_dir = absolutize_path(req_cfg.out_dir);
-        if let Ok(state) = ensure_d8_daemon_running(req_cfg.toolchain, &abs_cache_root) {
-            let mut req = format!(
-                "{}\n{daemon_cmd}\n{}\n{}\n{}\n{}\n{}\n",
-                state.token,
-                req_cfg.min_sdk,
-                req_cfg.build_type.as_str(),
-                if intermediate { "1" } else { "0" },
-                abs_out_dir.display(),
-                req_cfg.libs.len(),
-            );
-            for p in req_cfg.libs {
-                req.push_str(&absolutize_path(p).display().to_string());
-                req.push('\n');
+        match ensure_d8_daemon_running(req_cfg.toolchain, &abs_cache_root) {
+            Ok(state) => {
+                let mut req = format!(
+                    "{}\n{daemon_cmd}\n{}\n{}\n{}\n{}\n{}\n",
+                    state.token,
+                    req_cfg.min_sdk,
+                    req_cfg.build_type.as_str(),
+                    if intermediate { "1" } else { "0" },
+                    abs_out_dir.display(),
+                    req_cfg.libs.len(),
+                );
+                for p in req_cfg.libs {
+                    req.push_str(&absolutize_path(p).display().to_string());
+                    req.push('\n');
+                }
+                req.push_str(&format!("{}\n", req_cfg.classpath.len()));
+                for p in req_cfg.classpath {
+                    req.push_str(&absolutize_path(p).display().to_string());
+                    req.push('\n');
+                }
+                req.push_str(&format!("{}\n", req_cfg.inputs.len()));
+                for p in req_cfg.inputs {
+                    req.push_str(&absolutize_path(p).display().to_string());
+                    req.push('\n');
+                }
+                match send_daemon_request(&state, &req) {
+                    Ok(_) => return Ok(true),
+                    Err(err) => {
+                        eprintln!(
+                            "warning: D8 daemon request failed ({err}); falling back to d8 CLI"
+                        );
+                    }
+                }
             }
-            req.push_str(&format!("{}\n", req_cfg.classpath.len()));
-            for p in req_cfg.classpath {
-                req.push_str(&absolutize_path(p).display().to_string());
-                req.push('\n');
+            Err(err) => {
+                eprintln!("warning: D8 daemon unavailable ({err}); falling back to d8 CLI");
             }
-            req.push_str(&format!("{}\n", req_cfg.inputs.len()));
-            for p in req_cfg.inputs {
-                req.push_str(&absolutize_path(p).display().to_string());
-                req.push('\n');
-            }
-            send_daemon_request(&state, &req)?;
-            return Ok(true);
         }
     }
     run_d8_single_cli(
@@ -978,8 +1000,12 @@ pub fn run_warm_sign(req_cfg: WarmSignRequest<'_>) -> Result<bool, String> {
         return Ok(false);
     }
     let abs_cache_root = absolutize_path(req_cfg.cache_root);
-    let Ok(state) = ensure_d8_daemon_running(req_cfg.toolchain, &abs_cache_root) else {
-        return Ok(false);
+    let state = match ensure_d8_daemon_running(req_cfg.toolchain, &abs_cache_root) {
+        Ok(state) => state,
+        Err(err) => {
+            eprintln!("warning: D8/sign daemon unavailable ({err}); falling back to apksigner CLI");
+            return Ok(false);
+        }
     };
     let req = format!(
         "{}\nSIGN\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
@@ -992,8 +1018,15 @@ pub fn run_warm_sign(req_cfg: WarmSignRequest<'_>) -> Result<bool, String> {
         req_cfg.key_password,
         req_cfg.min_sdk
     );
-    send_daemon_request(&state, &req)?;
-    Ok(true)
+    match send_daemon_request(&state, &req) {
+        Ok(_) => Ok(true),
+        Err(err) => {
+            eprintln!("warning: D8/sign daemon SIGN failed ({err}); falling back to apksigner CLI");
+            // Remove any partial output so the CLI fallback writes a clean file.
+            let _ = fs::remove_file(req_cfg.out_apk);
+            Ok(false)
+        }
+    }
 }
 
 /// Verifies an APK signature in-process inside the warm `RbuildD8Daemon` JVM.
@@ -1008,16 +1041,27 @@ pub fn run_warm_verify(
         return Ok(None);
     }
     let abs_cache_root = absolutize_path(cache_root);
-    let Ok(state) = ensure_d8_daemon_running(toolchain, &abs_cache_root) else {
-        return Ok(None);
+    let state = match ensure_d8_daemon_running(toolchain, &abs_cache_root) {
+        Ok(state) => state,
+        Err(err) => {
+            eprintln!("warning: D8/sign daemon unavailable ({err}); falling back to apksigner CLI");
+            return Ok(None);
+        }
     };
     let req = format!(
         "{}\nVERIFY\n{}\n",
         state.token,
         absolutize_path(apk).display()
     );
-    let report = send_daemon_request(&state, &req)?;
-    Ok(Some(report))
+    match send_daemon_request(&state, &req) {
+        Ok(report) => Ok(Some(report)),
+        Err(err) => {
+            eprintln!(
+                "warning: D8/sign daemon VERIFY failed ({err}); falling back to apksigner CLI"
+            );
+            Ok(None)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1077,6 +1121,265 @@ fn run_d8_single_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    /// Fake D8/apksigner daemon that answers PING but fails every real command,
+    /// simulating an upstream D8/apksigner API break at request time.
+    struct FailingDaemon {
+        port: u16,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<thread::JoinHandle<usize>>,
+    }
+
+    impl FailingDaemon {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake daemon");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_flag = stop.clone();
+            let handle = thread::spawn(move || {
+                let mut real_requests = 0usize;
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut writer = match stream.try_clone() {
+                                Ok(s) => s,
+                                Err(_) => continue,
+                            };
+                            let mut reader = BufReader::new(stream);
+                            let mut token_line = String::new();
+                            if reader.read_line(&mut token_line).unwrap_or(0) == 0 {
+                                continue;
+                            }
+                            let mut cmd = String::new();
+                            if reader.read_line(&mut cmd).unwrap_or(0) == 0 {
+                                continue;
+                            }
+                            if cmd.trim() == "PING" {
+                                let _ = writer
+                                    .write_all(format!("OK\n{}\n", std::process::id()).as_bytes());
+                                let _ = writer.flush();
+                                continue;
+                            }
+                            real_requests += 1;
+                            // Drain whatever is already buffered, then reply with a
+                            // daemon-side failure (non-zero result code).
+                            let _ = reader
+                                .get_ref()
+                                .set_read_timeout(Some(Duration::from_millis(50)));
+                            let mut line = String::new();
+                            let _ = reader.read_line(&mut line);
+                            let body = "simulated upstream API breakage";
+                            let resp = format!("RESULT\n1\n{}\n{}", body.len(), body);
+                            let _ = writer.write_all(resp.as_bytes());
+                            let _ = writer.flush();
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                real_requests
+            });
+            Self {
+                port,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn wait(mut self) -> usize {
+            self.stop.store(true, Ordering::Relaxed);
+            self.handle
+                .take()
+                .map(|h| h.join().unwrap_or(0))
+                .unwrap_or(0)
+        }
+    }
+
+    fn write_fake_state(cache_root: &Path, port: u16, token: &str, bt: &str) {
+        let dir = cache_root.join("worker");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("d8-daemon.state"),
+            format!("{port}\n{}\n{token}\n{bt}\nproto=7\n", std::process::id()),
+        )
+        .unwrap();
+    }
+
+    fn write_executable(path: &Path, content: &str) {
+        fs::write(path, content).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn fallback_toolchain(base: &Path) -> Toolchain {
+        Toolchain {
+            sdk_root: base.join("sdk"),
+            build_tools_version: "36.0.0".to_string(),
+            build_tools_dir: base.join("sdk/build-tools/36.0.0"),
+            platform_name: "android-36".to_string(),
+            android_jar: base.join("sdk/platforms/android-36/android.jar"),
+            aapt2: PathBuf::from("/bin/false"),
+            d8: base.join("fake-d8.sh"),
+            d8_jar: Some(base.join("d8.jar")),
+            zipalign: PathBuf::from("/bin/false"),
+            apksigner: base.join("fake-apksigner.sh"),
+            apksigner_jar: Some(base.join("apksigner.jar")),
+            java: PathBuf::from("/bin/false"),
+            javac: PathBuf::from("/bin/false"),
+            jar: PathBuf::from("/bin/false"),
+            jarsigner: PathBuf::from("/bin/false"),
+            keytool: PathBuf::from("/bin/false"),
+            kotlinc: PathBuf::from("/bin/false"),
+            kotlin_stdlib: PathBuf::from("/bin/false"),
+            kotlin_compiler_jar: None,
+            compose_plugin: None,
+            serialization_plugin: None,
+            compiler_plugins: std::collections::BTreeMap::new(),
+            kotlinc_fingerprint: "fp-test".to_string(),
+            ndk_dir: None,
+        }
+    }
+
+    #[test]
+    fn d8_dex_daemon_failure_falls_back_to_cli() {
+        let base =
+            std::env::temp_dir().join(format!("rbuild_d8_fallback_dex_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let args_log = base.join("d8-args.log");
+        write_executable(
+            &base.join("fake-d8.sh"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+                args_log.display()
+            ),
+        );
+        let tc = fallback_toolchain(&base);
+        let cache_root = base.join("cache");
+        let daemon = FailingDaemon::start();
+        write_fake_state(&cache_root, daemon.port, "tok", &tc.build_tools_version);
+        let input = base.join("A.class");
+        fs::write(&input, b"class").unwrap();
+        let out_dir = base.join("out");
+
+        let used = run_d8_dex_inner(
+            D8DexRequest {
+                inputs: &[input],
+                libs: &[],
+                classpath: &[],
+                out_dir: &out_dir,
+                min_sdk: 24,
+                build_type: BuildType::Debug,
+                intermediate: false,
+                toolchain: &tc,
+                cache_root: &cache_root,
+                use_daemon: true,
+            },
+            false,
+        )
+        .expect("daemon failure must fall back to d8 CLI");
+        assert!(!used, "CLI fallback must report daemon not used");
+        let logged = fs::read_to_string(&args_log).expect("fake d8 must have been invoked");
+        assert!(logged.contains("--min-api"));
+        assert!(logged.contains("A.class"));
+        assert_eq!(daemon.wait(), 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn d8_batch_daemon_failure_falls_back_to_cli() {
+        let base =
+            std::env::temp_dir().join(format!("rbuild_d8_fallback_batch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let args_log = base.join("d8-args.log");
+        write_executable(
+            &base.join("fake-d8.sh"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nexit 0\n",
+                args_log.display()
+            ),
+        );
+        let tc = fallback_toolchain(&base);
+        let cache_root = base.join("cache");
+        let daemon = FailingDaemon::start();
+        write_fake_state(&cache_root, daemon.port, "tok", &tc.build_tools_version);
+        let lib_jar = base.join("lib.jar");
+        fs::write(&lib_jar, b"jar").unwrap();
+        let job_out = base.join("job-out");
+        let jobs = vec![D8BatchJob {
+            jar_paths: vec![lib_jar.clone()],
+            out_dir: job_out.clone(),
+        }];
+
+        let used = run_d8_batch(
+            &jobs,
+            24,
+            BuildType::Debug,
+            &tc,
+            &cache_root,
+            &base.join("work"),
+            true,
+            None,
+        )
+        .expect("batch daemon failure must fall back to d8 CLI");
+        assert!(!used, "CLI fallback must report daemon not used");
+        let logged = fs::read_to_string(&args_log).expect("fake d8 must have been invoked");
+        assert!(logged.contains("lib.jar"), "{logged}");
+        assert_eq!(daemon.wait(), 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn warm_sign_and_verify_daemon_failures_fall_back() {
+        let base =
+            std::env::temp_dir().join(format!("rbuild_d8_fallback_sign_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let tc = fallback_toolchain(&base);
+        let cache_root = base.join("cache");
+        let daemon = FailingDaemon::start();
+        write_fake_state(&cache_root, daemon.port, "tok", &tc.build_tools_version);
+
+        let in_apk = base.join("in.apk");
+        let out_apk = base.join("out.apk");
+        fs::write(&in_apk, b"apk").unwrap();
+        fs::write(&out_apk, b"partial-daemon-output").unwrap();
+        let signed = run_warm_sign(WarmSignRequest {
+            in_apk: &in_apk,
+            out_apk: &out_apk,
+            store_file: &base.join("ks.jks"),
+            store_password: "pass",
+            key_alias: "alias",
+            key_password: "pass",
+            min_sdk: 24,
+            toolchain: &tc,
+            cache_root: &cache_root,
+            use_daemon: true,
+        })
+        .expect("sign daemon failure must return Ok(false)");
+        assert!(!signed, "must fall back to apksigner CLI");
+        assert!(
+            !out_apk.exists(),
+            "partial daemon output must be removed before CLI fallback"
+        );
+
+        let verified = run_warm_verify(&in_apk, &tc, &cache_root, true)
+            .expect("verify daemon failure must return Ok(None)");
+        assert!(verified.is_none(), "must fall back to apksigner verify CLI");
+        assert_eq!(daemon.wait(), 2);
+        let _ = fs::remove_dir_all(&base);
+    }
 
     fn jar(name: &str, sha: &str, size_bytes: u64) -> D8JarItem {
         D8JarItem {

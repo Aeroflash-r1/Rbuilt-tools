@@ -32,6 +32,10 @@ import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -95,6 +99,11 @@ public class RbuildKtDaemon {
 
         K2JVMCompiler compiler = new K2JVMCompiler();
 
+        // Reusable bounded pool instead of a new Thread per connection.
+        // SynchronousQueue + max 32 keeps PING responsive while a compile
+        // runs (core threads stay alive across builds).
+        ThreadPoolExecutor connPool = new ThreadPoolExecutor(
+            2, 32, 60L, TimeUnit.SECONDS, new SynchronousQueue<Runnable>());
         try {
             while (running.get()) {
                 if (active.get() == 0 && System.currentTimeMillis() - lastActive.get() > idleMillis) {
@@ -109,7 +118,7 @@ public class RbuildKtDaemon {
                 lastActive.set(System.currentTimeMillis());
                 final Socket client = sock;
                 active.incrementAndGet();
-                Thread worker = new Thread(() -> {
+                Runnable worker = () -> {
                     try (Socket s = client) {
                         s.setSoTimeout(300_000);
                         BufferedReader br = new BufferedReader(
@@ -235,10 +244,16 @@ public class RbuildKtDaemon {
                         active.decrementAndGet();
                         lastActive.set(System.currentTimeMillis());
                     }
-                });
-                worker.start();
+                };
+                try {
+                    connPool.execute(worker);
+                } catch (RejectedExecutionException ree) {
+                    active.decrementAndGet();
+                    try { client.close(); } catch (Throwable ignored) {}
+                }
             }
         } finally {
+            connPool.shutdownNow();
             server.close();
             try {
                 Files.deleteIfExists(stateFile);
@@ -760,91 +775,118 @@ fn generate_token() -> String {
     sha256_bytes(&seed)[..32].to_string()
 }
 
+/// Cache keys for the two independently-compiled Kotlin daemon pieces.
+/// `RbuildKtDaemon.java` is keyed by the Kotlin version + core source, while
+/// `RbuildKtIncrementalRunner.java` is keyed solely by its own source, so
+/// editing one only recompiles that one.
+fn daemon_artifact_keys(kotlinc_fingerprint: &str) -> (String, String) {
+    let core_key = sha256_bytes(
+        format!("kt-daemon-core-v7|{kotlinc_fingerprint}|{KT_DAEMON_JAVA}").as_bytes(),
+    );
+    let ic_key = sha256_bytes(format!("kt-daemon-ic-v1|{KT_INCREMENTAL_JAVA}").as_bytes());
+    (core_key, ic_key)
+}
+
+struct CompiledDaemonDirs {
+    core: PathBuf,
+    ic: Option<PathBuf>,
+}
+
+impl CompiledDaemonDirs {
+    fn classpath_entries(&self) -> Vec<String> {
+        let mut out = vec![self.core.display().to_string()];
+        if let Some(ic) = &self.ic {
+            out.push(ic.display().to_string());
+        }
+        out
+    }
+}
+
 fn ensure_compiled_daemon(
     toolchain: &Toolchain,
     compiler_jar: &Path,
     cache_root: &Path,
-) -> Result<PathBuf, String> {
-    let key = sha256_bytes(
-        format!(
-            "kt-daemon-v6|{}|{}|{}",
-            toolchain.kotlinc_fingerprint, KT_DAEMON_JAVA, KT_INCREMENTAL_JAVA
-        )
-        .as_bytes(),
-    );
-    let runner_dir = daemon_dir(cache_root).join(format!("kt-{}", &key[..12]));
-    let class_file = runner_dir.join("RbuildKtDaemon.class");
-    if class_file.is_file() {
-        return Ok(runner_dir);
-    }
-    fs::create_dir_all(&runner_dir)
-        .map_err(|e| format!("failed to create {}: {e}", runner_dir.display()))?;
+) -> Result<CompiledDaemonDirs, String> {
+    let (core_key, ic_key) = daemon_artifact_keys(&toolchain.kotlinc_fingerprint);
+    let core_dir = daemon_dir(cache_root).join(format!("kt-core-{}", &core_key[..12]));
+    let ic_dir = daemon_dir(cache_root).join(format!("kt-ic-{}", &ic_key[..12]));
 
     // 1. Core daemon runner: only relies on invariant CLI compiler classes.
-    let src_file = runner_dir.join("RbuildKtDaemon.java");
-    fs::write(&src_file, KT_DAEMON_JAVA)
-        .map_err(|e| format!("failed to write {}: {e}", src_file.display()))?;
-
-    let out = Command::new(&toolchain.javac)
-        .arg("--release")
-        .arg("11")
-        .arg("-cp")
-        .arg(compiler_jar)
-        .arg("-d")
-        .arg(&runner_dir)
-        .arg(&src_file)
-        .output()
-        .map_err(|e| format!("failed to spawn javac for Kotlin daemon: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "failed to compile RbuildKtDaemon.java:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
+    if !core_dir.join("RbuildKtDaemon.class").is_file() {
+        fs::create_dir_all(&core_dir)
+            .map_err(|e| format!("failed to create {}: {e}", core_dir.display()))?;
+        let src_file = core_dir.join("RbuildKtDaemon.java");
+        fs::write(&src_file, KT_DAEMON_JAVA)
+            .map_err(|e| format!("failed to write {}: {e}", src_file.display()))?;
+        let out = Command::new(&toolchain.javac)
+            .arg("--release")
+            .arg("11")
+            .arg("-cp")
+            .arg(compiler_jar)
+            .arg("-d")
+            .arg(&core_dir)
+            .arg(&src_file)
+            .output()
+            .map_err(|e| format!("failed to spawn javac for Kotlin daemon: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "failed to compile RbuildKtDaemon.java:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
     }
 
     // 2. Incremental companion runner: supports Kotlin 2.3.x, 2.4.x, and 2.5.0+.
     // A failure here MUST NEVER prevent the normal Kotlin daemon from starting.
-    let ic_src_file = runner_dir.join("RbuildKtIncrementalRunner.java");
-    if fs::write(&ic_src_file, KT_INCREMENTAL_JAVA).is_ok() {
-        let cp = format!("{}:{}", compiler_jar.display(), runner_dir.display());
-        let ic_out = Command::new(&toolchain.javac)
-            .arg("--release")
-            .arg("11")
-            .arg("-cp")
-            .arg(&cp)
-            .arg("-d")
-            .arg(&runner_dir)
-            .arg(&ic_src_file)
-            .output();
-        let wdir = daemon_dir(cache_root);
-        let _ = fs::create_dir_all(&wdir);
-        let err_path = wdir.join("ic-runner-error.txt");
-        if let Ok(res) = ic_out {
-            if !res.status.success() {
-                let stderr = String::from_utf8_lossy(&res.stderr);
-                let first_line = stderr
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("unknown javac error")
-                    .trim();
-                let _ = fs::write(&err_path, first_line);
-                if let Ok(mut f) = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(wdir.join("kt-daemon.log"))
-                {
-                    let _ = writeln!(
-                        f,
-                        "note: RbuildKtIncrementalRunner compile failed (falling back to standard daemon):\n{stderr}"
-                    );
+    if !ic_dir.join("RbuildKtIncrementalRunner.class").is_file()
+        && fs::create_dir_all(&ic_dir).is_ok()
+    {
+        let ic_src_file = ic_dir.join("RbuildKtIncrementalRunner.java");
+        if fs::write(&ic_src_file, KT_INCREMENTAL_JAVA).is_ok() {
+            let ic_out = Command::new(&toolchain.javac)
+                .arg("--release")
+                .arg("11")
+                .arg("-cp")
+                .arg(compiler_jar)
+                .arg("-d")
+                .arg(&ic_dir)
+                .arg(&ic_src_file)
+                .output();
+            let wdir = daemon_dir(cache_root);
+            let _ = fs::create_dir_all(&wdir);
+            let err_path = wdir.join("ic-runner-error.txt");
+            if let Ok(res) = ic_out {
+                if !res.status.success() {
+                    let stderr = String::from_utf8_lossy(&res.stderr);
+                    let first_line = stderr
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("unknown javac error")
+                        .trim();
+                    let _ = fs::write(&err_path, first_line);
+                    if let Ok(mut f) = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(wdir.join("kt-daemon.log"))
+                    {
+                        let _ = writeln!(
+                            f,
+                            "note: RbuildKtIncrementalRunner compile failed (falling back to standard daemon):\n{stderr}"
+                        );
+                    }
+                } else {
+                    let _ = fs::remove_file(&err_path);
                 }
-            } else {
-                let _ = fs::remove_file(&err_path);
             }
         }
     }
 
-    Ok(runner_dir)
+    let ic = if ic_dir.join("RbuildKtIncrementalRunner.class").is_file() {
+        Some(ic_dir)
+    } else {
+        None
+    };
+    Ok(CompiledDaemonDirs { core: core_dir, ic })
 }
 
 fn connect(port: u16, timeout: Duration) -> Result<TcpStream, String> {
@@ -912,7 +954,7 @@ pub fn ensure_daemon_running(
         .kotlin_compiler_jar
         .as_ref()
         .ok_or_else(|| "kotlin-compiler.jar not found next to kotlinc".to_string())?;
-    let runner_dir = ensure_compiled_daemon(toolchain, compiler_jar, cache_root)?;
+    let compiled_daemon = ensure_compiled_daemon(toolchain, compiler_jar, cache_root)?;
     let wdir = daemon_dir(cache_root);
     fs::create_dir_all(&wdir).map_err(|e| format!("failed to create {}: {e}", wdir.display()))?;
 
@@ -929,7 +971,9 @@ pub fn ensure_daemon_running(
         .map_err(|e| format!("failed to clone log handle: {e}"))?;
 
     let token = generate_token();
-    let cp = format!("{}:{}", compiler_jar.display(), runner_dir.display());
+    let mut cp_parts = vec![compiler_jar.display().to_string()];
+    cp_parts.extend(compiled_daemon.classpath_entries());
+    let cp = cp_parts.join(":");
     let mut cmd = Command::new(&toolchain.java);
     cmd.arg(jvm_heap_arg_for(JvmHeapProfile::Kotlinc));
     for flag in jvm_gc_args() {
@@ -1919,6 +1963,41 @@ pub fn compile_incremental_with_daemon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_core_and_ic_cache_keys_are_independent() {
+        let (core_a, ic_a) = daemon_artifact_keys("kotlinc-fp-1");
+        let (core_b, ic_b) = daemon_artifact_keys("kotlinc-fp-2");
+        assert_eq!(core_a.len(), 64);
+        assert_eq!(ic_a.len(), 64);
+        // The core key depends on the kotlinc fingerprint; the IC key does not.
+        assert_ne!(core_a, core_b);
+        assert_eq!(ic_a, ic_b);
+        // IC key depends only on KT_INCREMENTAL_JAVA, not on KT_DAEMON_JAVA.
+        assert_eq!(
+            ic_a,
+            sha256_bytes(format!("kt-daemon-ic-v1|{KT_INCREMENTAL_JAVA}").as_bytes())
+        );
+        let dirs = CompiledDaemonDirs {
+            core: PathBuf::from("/cache/kt-core-aaaa"),
+            ic: Some(PathBuf::from("/cache/kt-ic-bbbb")),
+        };
+        assert_eq!(
+            dirs.classpath_entries(),
+            vec![
+                "/cache/kt-core-aaaa".to_string(),
+                "/cache/kt-ic-bbbb".to_string()
+            ]
+        );
+        let dirs_no_ic = CompiledDaemonDirs {
+            core: PathBuf::from("/cache/kt-core-aaaa"),
+            ic: None,
+        };
+        assert_eq!(
+            dirs_no_ic.classpath_entries(),
+            vec!["/cache/kt-core-aaaa".to_string()]
+        );
+    }
 
     #[test]
     fn precomputed_hash_is_used_when_key_matches_and_read_fallback_otherwise() {

@@ -39,11 +39,21 @@ struct DepSpec {
     version: String,
 }
 
+/// Expected content digest for a downloaded artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExpectedChecksum {
+    algo: &'static str, // "sha256" or "sha1"
+    hex: String,
+}
+
 #[derive(Debug, Clone)]
 struct ArtifactMeta {
     ext: String,
     url: String,
     deps: Vec<DepSpec>,
+    /// Checksum published in the `.module` file entry for the chosen artifact,
+    /// when present (avoids an extra sidecar HTTP request on download).
+    checksum: Option<ExpectedChecksum>,
 }
 
 #[derive(Debug, Clone)]
@@ -411,6 +421,8 @@ pub fn resolve_dependencies_with_excludes(
                 label: format!("{artifact}-{version}.{}", meta.ext),
                 url: meta.url.clone(),
                 dest: local_path.clone(),
+                expected: meta.checksum.clone(),
+                check_sidecar: true,
             });
         }
         pending.push((group, artifact, version, meta, local_path));
@@ -437,6 +449,261 @@ pub fn resolve_dependencies_with_excludes(
 
     write_lockfile(lockfile_path, &roots_key, &resolved)?;
     Ok(resolved)
+}
+
+#[derive(Debug, Clone)]
+struct BatchFetchRequest {
+    url: String,
+    dest: PathBuf,
+}
+
+/// Fetches multiple small text resources concurrently with a single
+/// `curl --parallel` process. Each URL is written to a unique temp file next to
+/// its destination and atomically renamed only when curl reports HTTP 200 with
+/// exit code 0; everything else is removed. Returns one bool per request, in
+/// request order (mapped via `%{urlnum}`, since `--parallel` completes out of
+/// order).
+fn fetch_urls_batch(requests: &[BatchFetchRequest], max_parallel: usize) -> Vec<bool> {
+    let mut results = vec![false; requests.len()];
+    if requests.is_empty() {
+        return results;
+    }
+    let pid = std::process::id();
+    let mut tmps: Vec<Option<PathBuf>> = Vec::with_capacity(requests.len());
+    for (idx, req) in requests.iter().enumerate() {
+        let Some(parent) = req.dest.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            tmps.push(None);
+            continue;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            tmps.push(None);
+            continue;
+        }
+        let stem = req
+            .dest
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("meta");
+        let tmp = parent.join(format!(".{stem}.batch.{pid}.{idx}"));
+        let _ = fs::remove_file(&tmp);
+        tmps.push(Some(tmp));
+    }
+
+    let mut cmd = Command::new("curl");
+    cmd.arg("-sS")
+        .arg("--parallel")
+        .arg("--parallel-max")
+        .arg(max_parallel.max(1).to_string())
+        .arg("-f")
+        .args(["--connect-timeout", "6", "--max-time", "20"])
+        .args(["--proto", "=http,https", "--proto-redir", "=http,https"])
+        .args(["--write-out", "%{urlnum}\t%{http_code}\t%{exitcode}\n"]);
+    let mut any_requested = false;
+    for (req, tmp) in requests.iter().zip(&tmps) {
+        // `--url` keeps URLs starting with '-' from being parsed as options.
+        if let Some(tmp) = tmp {
+            cmd.arg("-o").arg(tmp).arg("--url").arg(&req.url);
+            any_requested = true;
+        }
+    }
+    if !any_requested {
+        return results;
+    }
+
+    let output = match cmd.output() {
+        Ok(o) => o,
+        Err(_) => {
+            for tmp in tmps.iter().flatten() {
+                let _ = fs::remove_file(tmp);
+            }
+            return results;
+        }
+    };
+
+    // One `--write-out` line per transfer: urlnum, http_code, exitcode.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let mut parts = line.split('\t');
+        let Some(idx) = parts.next().and_then(|s| s.trim().parse::<usize>().ok()) else {
+            continue;
+        };
+        let http_code = parts.next().unwrap_or("").trim();
+        let exit_code = parts.next().unwrap_or("").trim();
+        if idx < requests.len() && exit_code == "0" && http_code == "200" {
+            results[idx] = true;
+        }
+    }
+
+    for (idx, tmp) in tmps.iter().enumerate() {
+        let Some(tmp) = tmp else {
+            continue;
+        };
+        if results[idx] {
+            // Validate UTF-8 like curl_get_text_resilient and commit atomically.
+            match fs::read_to_string(tmp) {
+                Ok(_) => {
+                    if fs::rename(tmp, &requests[idx].dest).is_err() {
+                        results[idx] = false;
+                        let _ = fs::remove_file(tmp);
+                    }
+                }
+                Err(_) => {
+                    results[idx] = false;
+                    let _ = fs::remove_file(tmp);
+                }
+            }
+        } else {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+    results
+}
+
+struct BatchMetaTarget {
+    artifact: String,
+    version: String,
+    depth: usize,
+    repo: String,
+    module_rel: String,
+    pom_rel: String,
+    module_cache: PathBuf,
+    pom_cache: PathBuf,
+}
+
+/// Batches the primary-repository metadata fetches for a dependency wave into
+/// at most two `curl --parallel` processes per redirect level: one for
+/// `.module` files and one for fallback `.pom` files. `available-at` redirect
+/// targets are followed in the next level (up to depth 4). Anything left over
+/// (secondary repositories, transient retries, invalid responses) is handled by
+/// the existing resilient per-URL `prefetch_one_meta` path.
+fn prefetch_meta_batched(
+    initial: &[&DepSpec],
+    repos: &[String],
+    m2_cache: &Path,
+    meta_fetched: &AtomicUsize,
+    progress: Option<&Arc<Mutex<String>>>,
+) -> Result<(), String> {
+    if repos.is_empty() {
+        return Ok(());
+    }
+    let max_parallel = cpu_worker_count(META_WORKERS);
+    let mut frontier: Vec<(String, String, String, usize)> = initial
+        .iter()
+        .map(|d| (d.group.clone(), d.artifact.clone(), d.version.clone(), 0))
+        .collect();
+    let mut visited: HashSet<(String, String, String)> = HashSet::new();
+
+    while !frontier.is_empty() {
+        let mut targets: Vec<BatchMetaTarget> = Vec::new();
+        for (group, artifact, version, depth) in frontier.drain(..) {
+            if depth > 4 {
+                continue;
+            }
+            if !visited.insert((group.clone(), artifact.clone(), version.clone())) {
+                continue;
+            }
+            validate_maven_coord(&group, &artifact, &version)?;
+            let ordered = ordered_repos_for(&group, repos);
+            let Some(repo) = ordered.first() else {
+                continue;
+            };
+            let g_path = group.replace('.', "/");
+            let module_rel = format!("{g_path}/{artifact}/{version}/{artifact}-{version}.module");
+            let pom_rel = format!("{g_path}/{artifact}/{version}/{artifact}-{version}.pom");
+            let module_cache = m2_join(m2_cache, &module_rel)?;
+            let pom_cache = m2_join(m2_cache, &pom_rel)?;
+            targets.push(BatchMetaTarget {
+                artifact,
+                version,
+                depth,
+                repo: (*repo).clone(),
+                module_rel,
+                pom_rel,
+                module_cache,
+                pom_cache,
+            });
+        }
+
+        // Level 1: `.module` files (only for deps that don't have one cached).
+        let mut mod_reqs = Vec::new();
+        let mut mod_owners = Vec::new();
+        for (i, t) in targets.iter().enumerate() {
+            if t.module_cache.is_file() {
+                continue;
+            }
+            mod_reqs.push(BatchFetchRequest {
+                url: format!("{}/{}", t.repo.trim_end_matches('/'), t.module_rel),
+                dest: t.module_cache.clone(),
+            });
+            mod_owners.push(i);
+        }
+        for (req_i, ok) in fetch_urls_batch(&mod_reqs, max_parallel).iter().enumerate() {
+            if !*ok {
+                continue;
+            }
+            let t = &targets[mod_owners[req_i]];
+            if let Ok(repo_file) = m2_join(m2_cache, &format!("{}.repo", t.module_rel)) {
+                let _ = write_cached(&repo_file, &t.repo);
+            }
+            let count = meta_fetched.fetch_add(1, Ordering::Relaxed) + 1;
+            update_progress(
+                progress,
+                format!("meta {count}: {}-{}", t.artifact, t.version),
+            );
+        }
+
+        // Level 2: `.pom` fallback for modules that are missing or unusable
+        // (redirect-only modules are followed below instead).
+        let mut pom_reqs = Vec::new();
+        let mut pom_owners = Vec::new();
+        for (i, t) in targets.iter().enumerate() {
+            if t.pom_cache.is_file() {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&t.module_cache) {
+                if extract_redirect_target(&text).is_some() {
+                    continue;
+                }
+                if module_has_usable_variant(&text) {
+                    continue;
+                }
+            }
+            pom_reqs.push(BatchFetchRequest {
+                url: format!("{}/{}", t.repo.trim_end_matches('/'), t.pom_rel),
+                dest: t.pom_cache.clone(),
+            });
+            pom_owners.push(i);
+        }
+        for (req_i, ok) in fetch_urls_batch(&pom_reqs, max_parallel).iter().enumerate() {
+            if !*ok {
+                continue;
+            }
+            let t = &targets[pom_owners[req_i]];
+            if let Ok(repo_file) = m2_join(m2_cache, &format!("{}.repo", t.pom_rel)) {
+                let _ = write_cached(&repo_file, &t.repo);
+            }
+            let count = meta_fetched.fetch_add(1, Ordering::Relaxed) + 1;
+            update_progress(
+                progress,
+                format!("meta {count}: {}-{}", t.artifact, t.version),
+            );
+        }
+
+        // Follow available-at redirects (cached or just fetched).
+        let mut next_frontier: Vec<(String, String, String, usize)> = Vec::new();
+        for t in &targets {
+            if t.depth >= 4 {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&t.module_cache) {
+                if let Some((ag, am, av)) = extract_redirect_target(&text) {
+                    next_frontier.push((ag, am, av, t.depth + 1));
+                }
+            }
+        }
+        frontier = next_frontier;
+    }
+    Ok(())
 }
 
 fn prefetch_meta_wave(
@@ -476,6 +743,11 @@ fn prefetch_meta_wave(
     if to_fetch.is_empty() {
         return Ok(());
     }
+
+    // Batch primary-repository metadata requests into `curl --parallel`
+    // processes; the thread pool below then only handles leftovers (secondary
+    // repos, transient retries, invalid responses).
+    prefetch_meta_batched(&to_fetch, repos, m2_cache, meta_fetched, progress)?;
 
     let next_idx = AtomicUsize::new(0);
     let workers = to_fetch.len().min(cpu_worker_count(META_WORKERS));
@@ -677,6 +949,12 @@ struct DownloadJob {
     label: String,
     url: String,
     dest: PathBuf,
+    /// Checksum from Maven `.module` metadata, when known.
+    expected: Option<ExpectedChecksum>,
+    /// Whether to fall back to fetching a `.sha256`/`.sha1` sidecar when no
+    /// `expected` checksum is known. Lockfile-driven downloads set this to
+    /// false because `try_load_lockfile` verifies the lockfile SHA-256 itself.
+    check_sidecar: bool,
 }
 
 fn download_jobs_parallel(
@@ -711,7 +989,12 @@ fn download_jobs_parallel(
                     break;
                 }
                 let job = &jobs[idx];
-                match download_to_file_resilient(&job.url, &job.dest) {
+                match download_to_file_resilient(
+                    &job.url,
+                    &job.dest,
+                    job.expected.as_ref(),
+                    job.check_sidecar,
+                ) {
                     Ok(_) => {
                         let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                         update_progress(sink, format!("downloads {n}/{total}: {}", job.label));
@@ -899,6 +1182,7 @@ fn fetch_artifact_meta(
                             ext: ext.to_string(),
                             url: full_url,
                             deps,
+                            checksum: checksum_from_module_file(f),
                         }));
                     }
                 }
@@ -961,6 +1245,7 @@ fn fetch_artifact_meta(
             ext: ext.to_string(),
             url,
             deps,
+            checksum: None,
         }));
     }
 
@@ -1771,23 +2056,85 @@ fn sha1_file(path: &Path) -> Result<String, String> {
     Ok(h.finish_hex())
 }
 
+/// Validates a hex digest string of the expected length.
+fn is_valid_hex_digest(digest: &str, hex_len: usize) -> bool {
+    digest.len() == hex_len && digest.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 /// Extracts the hex digest (first whitespace-separated token) from a Maven
 /// checksum sidecar body, validating its length and alphabet.
 fn parse_checksum_sidecar(body: &str, hex_len: usize) -> Option<String> {
     let token = body.split_whitespace().next()?;
-    if token.len() == hex_len && token.chars().all(|c| c.is_ascii_hexdigit()) {
+    if is_valid_hex_digest(token, hex_len) {
         Some(token.to_ascii_lowercase())
     } else {
         None
     }
 }
 
-/// Hosts (per process) known not to publish a given checksum sidecar suffix,
-/// e.g. Maven Central answers 404 for `.sha256`. Remembering this avoids a
-/// wasted probe request for every subsequent artifact from the same host.
-fn missing_sidecar_hosts() -> &'static Mutex<HashSet<String>> {
-    static CACHE: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
+/// Extracts the published checksum of an artifact from its Gradle Module
+/// Metadata `files[]` entry (`sha256`, else `sha1`). `None` when the module
+/// omits both or they are malformed.
+fn checksum_from_module_file(file: &JsonValue) -> Option<ExpectedChecksum> {
+    if let Some(v) = file.get_str("sha256") {
+        if is_valid_hex_digest(v, 64) {
+            return Some(ExpectedChecksum {
+                algo: "sha256",
+                hex: v.to_ascii_lowercase(),
+            });
+        }
+    }
+    if let Some(v) = file.get_str("sha1") {
+        if is_valid_hex_digest(v, 40) {
+            return Some(ExpectedChecksum {
+                algo: "sha1",
+                hex: v.to_ascii_lowercase(),
+            });
+        }
+    }
+    None
+}
+
+/// Verifies a downloaded file against an expected digest.
+fn verify_expected_checksum(path: &Path, expected: &ExpectedChecksum) -> Result<(), String> {
+    let actual = if expected.algo == "sha256" {
+        sha256_file(path)?
+    } else {
+        sha1_file(path)?
+    };
+    if actual != expected.hex {
+        return Err(format!(
+            "expected {} {}, got {actual}",
+            expected.algo, expected.hex
+        ));
+    }
+    Ok(())
+}
+
+/// Number of consecutive sidecar 404s a host must return (with no prior
+/// success for that suffix) before probes for that host+suffix are skipped.
+/// Maven Central never publishes `.sha256`; Google Maven publishes it for most
+/// artifacts but 404s a few old ones, so a single 404 must not disable the
+/// host-wide probe.
+const SIDECAR_MISS_THRESHOLD: u32 = 3;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SidecarHostState {
+    not_found: u32,
+    found: bool,
+}
+
+impl SidecarHostState {
+    fn disabled(&self) -> bool {
+        !self.found && self.not_found >= SIDECAR_MISS_THRESHOLD
+    }
+}
+
+/// Per-process checksum sidecar availability per `"<host>|<suffix>"`.
+fn sidecar_host_states() -> &'static Mutex<HashMap<String, SidecarHostState>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, SidecarHostState>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn checksum_host(url: &str) -> &str {
@@ -1796,15 +2143,19 @@ fn checksum_host(url: &str) -> &str {
 }
 
 /// Sidecar suffixes worth trying for `url` given hosts already known to
-/// lack them (entries are `"<host>|<suffix>"`).
+/// lack them.
 fn sidecar_suffixes_for(
     url: &str,
-    missing: &HashSet<String>,
+    states: &HashMap<String, SidecarHostState>,
 ) -> Vec<(&'static str, &'static str, usize)> {
     let host = checksum_host(url);
     [(".sha256", "sha256", 64usize), (".sha1", "sha1", 40usize)]
         .into_iter()
-        .filter(|(suffix, _, _)| !missing.contains(&format!("{host}|{suffix}")))
+        .filter(|(suffix, _, _)| {
+            !states
+                .get(&format!("{host}|{suffix}"))
+                .is_some_and(SidecarHostState::disabled)
+        })
         .collect()
 }
 
@@ -1814,30 +2165,37 @@ fn sidecar_suffixes_for(
 fn fetch_expected_checksum(url: &str) -> Option<(&'static str, String)> {
     let host = checksum_host(url).to_string();
     let to_try = {
-        let missing = missing_sidecar_hosts()
+        let states = sidecar_host_states()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        sidecar_suffixes_for(url, &missing)
+        sidecar_suffixes_for(url, &states)
     };
     for (suffix, algo, hex_len) in to_try {
         match curl_get_text_resilient(&format!("{url}{suffix}")) {
             FetchTextOutcome::Found(body) => {
                 if let Some(hex) = parse_checksum_sidecar(&body, hex_len) {
+                    record_sidecar_result(&host, suffix, true);
                     return Some((algo, hex));
                 }
             }
-            FetchTextOutcome::NotFound => mark_sidecar_missing(&host, suffix),
+            FetchTextOutcome::NotFound => record_sidecar_result(&host, suffix, false),
             FetchTextOutcome::NetworkError(_) => {}
         }
     }
     None
 }
 
-fn mark_sidecar_missing(host: &str, suffix: &str) {
-    let mut missing = missing_sidecar_hosts()
+fn record_sidecar_result(host: &str, suffix: &str, found: bool) {
+    let mut states = sidecar_host_states()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    missing.insert(format!("{host}|{suffix}"));
+    let entry = states.entry(format!("{host}|{suffix}")).or_default();
+    if found {
+        entry.found = true;
+        entry.not_found = 0;
+    } else {
+        entry.not_found = entry.not_found.saturating_add(1);
+    }
 }
 
 /// Verifies a freshly downloaded file against its repository checksum
@@ -1883,7 +2241,12 @@ fn cleanup_stale_part_files(dest: &Path, current_tmp: &Path) {
     }
 }
 
-fn download_to_file_resilient(url: &str, dest: &Path) -> Result<u64, String> {
+fn download_to_file_resilient(
+    url: &str,
+    dest: &Path,
+    expected: Option<&ExpectedChecksum>,
+    check_sidecar: bool,
+) -> Result<u64, String> {
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
@@ -1911,9 +2274,18 @@ fn download_to_file_resilient(url: &str, dest: &Path) -> Result<u64, String> {
             (code, msg) = run_curl_download(url, &tmp, false, force_http11, force_ipv4)?;
         }
         if code == Some(0) {
-            // Verify against the repository checksum sidecar (when published)
-            // before the artifact is committed to the cache.
-            if let Err(e) = verify_download_checksum(url, &tmp) {
+            // Verify the content before the artifact is committed to the cache:
+            // prefer the checksum published in `.module` metadata; otherwise
+            // (when enabled) fall back to the repository checksum sidecar.
+            let verify_result = if let Some(exp) = expected {
+                verify_expected_checksum(&tmp, exp)
+                    .map_err(|e| format!("checksum mismatch for {url}: {e}"))
+            } else if check_sidecar {
+                verify_download_checksum(url, &tmp)
+            } else {
+                Ok(())
+            };
+            if let Err(e) = verify_result {
                 let _ = fs::remove_file(&tmp);
                 return Err(e);
             }
@@ -2088,6 +2460,9 @@ fn try_load_lockfile(
                 label: format!("{artifact}-{version}.{ext}"),
                 url: url.to_string(),
                 dest: local_path.clone(),
+                expected: None,
+                // The lockfile's own SHA-256 is checked after download.
+                check_sidecar: false,
             });
         }
         entries.push(LockEntry {
@@ -2269,6 +2644,289 @@ pub fn is_excluded(group: &str, artifact: &str, excludes: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, Write};
+
+    /// Minimal loopback HTTP/1.1 stub for exercising curl-based fetch paths offline.
+    struct HttpStub {
+        base_url: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl HttpStub {
+        fn start(routes: HashMap<String, (u16, String)>) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let port = listener.local_addr().unwrap().port();
+            let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let routes = Arc::new(routes);
+            let reqs = requests.clone();
+            let stop_flag = stop.clone();
+            let handle = thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut reader = match stream.try_clone() {
+                                Ok(s) => std::io::BufReader::new(s),
+                                Err(_) => continue,
+                            };
+                            let mut request_line = String::new();
+                            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                                continue;
+                            }
+                            loop {
+                                let mut h = String::new();
+                                match reader.read_line(&mut h) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {
+                                        if h.trim().is_empty() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let path = request_line
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or("")
+                                .to_string();
+                            reqs.lock().unwrap().push(path.clone());
+                            let (status, body) = routes
+                                .get(&path)
+                                .cloned()
+                                .unwrap_or((404, "not found".to_string()));
+                            let reason = match status {
+                                200 => "OK",
+                                404 => "Not Found",
+                                _ => "Error",
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                base_url: format!("http://127.0.0.1:{port}"),
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn stop(mut self) -> Vec<String> {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn batch_fetch_maps_results_by_request_index() {
+        let dir = std::env::temp_dir().join(format!("rbuild_batch_fetch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut routes = HashMap::new();
+        routes.insert("/ok1".to_string(), (200u16, "body-one".to_string()));
+        routes.insert("/ok2".to_string(), (200u16, "body-two".to_string()));
+        let stub = HttpStub::start(routes);
+        let base = stub.base_url.clone();
+        let requests = vec![
+            BatchFetchRequest {
+                url: format!("{base}/ok1"),
+                dest: dir.join("one.txt"),
+            },
+            BatchFetchRequest {
+                url: format!("{base}/missing"),
+                dest: dir.join("missing.txt"),
+            },
+            BatchFetchRequest {
+                url: format!("{base}/ok2"),
+                dest: dir.join("two.txt"),
+            },
+        ];
+        let results = fetch_urls_batch(&requests, 4);
+        assert_eq!(results, vec![true, false, true]);
+        assert_eq!(fs::read_to_string(dir.join("one.txt")).unwrap(), "body-one");
+        assert_eq!(fs::read_to_string(dir.join("two.txt")).unwrap(), "body-two");
+        assert!(!dir.join("missing.txt").exists());
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.'))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        let seen = stub.stop();
+        assert_eq!(
+            seen.len(),
+            3,
+            "expected exactly 3 HTTP requests, got {seen:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefetch_meta_wave_batches_modules_poms_and_redirects() {
+        let dir =
+            std::env::temp_dir().join(format!("rbuild_batch_prefetch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let m2 = dir.join("m2");
+        fs::create_dir_all(&m2).unwrap();
+
+        let usable_module = r#"{"variants":[{"name":"release","attributes":{"org.gradle.usage":"java-runtime","org.gradle.category":"library"},"files":[{"name":"a.aar","url":"a.aar"}]}]}"#;
+        let redirect_module = r#"{"variants":[{"name":"release","attributes":{"org.gradle.usage":"java-runtime","org.gradle.category":"library"},"available-at":{"group":"com.example","module":"target","version":"2.0.0"}}]}"#;
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/com/example/ok/1.0.0/ok-1.0.0.module".to_string(),
+            (200u16, usable_module.to_string()),
+        );
+        routes.insert(
+            "/com/example/pomonly/1.0.0/pomonly-1.0.0.pom".to_string(),
+            (
+                200u16,
+                "<project><packaging>aar</packaging></project>".to_string(),
+            ),
+        );
+        routes.insert(
+            "/com/example/redir/1.0.0/redir-1.0.0.module".to_string(),
+            (200u16, redirect_module.to_string()),
+        );
+        routes.insert(
+            "/com/example/target/2.0.0/target-2.0.0.module".to_string(),
+            (200u16, usable_module.to_string()),
+        );
+        let stub = HttpStub::start(routes);
+        let repos = vec![stub.base_url.clone()];
+        let wave = vec![
+            DepSpec {
+                group: "com.example".to_string(),
+                artifact: "ok".to_string(),
+                version: "1.0.0".to_string(),
+            },
+            DepSpec {
+                group: "com.example".to_string(),
+                artifact: "pomonly".to_string(),
+                version: "1.0.0".to_string(),
+            },
+            DepSpec {
+                group: "com.example".to_string(),
+                artifact: "redir".to_string(),
+                version: "1.0.0".to_string(),
+            },
+        ];
+        let meta_fetched = AtomicUsize::new(0);
+        prefetch_meta_wave(&wave, &repos, &m2, &meta_fetched, None).expect("prefetch");
+        assert_eq!(meta_fetched.load(Ordering::Relaxed), 4);
+        assert!(m2.join("com/example/ok/1.0.0/ok-1.0.0.module").is_file());
+        assert!(m2
+            .join("com/example/ok/1.0.0/ok-1.0.0.module.repo")
+            .is_file());
+        assert!(m2
+            .join("com/example/pomonly/1.0.0/pomonly-1.0.0.pom")
+            .is_file());
+        assert!(m2
+            .join("com/example/pomonly/1.0.0/pomonly-1.0.0.pom.repo")
+            .is_file());
+        assert!(m2
+            .join("com/example/redir/1.0.0/redir-1.0.0.module")
+            .is_file());
+        assert!(m2
+            .join("com/example/target/2.0.0/target-2.0.0.module")
+            .is_file());
+        // No POMs fetched for usable or redirect modules.
+        assert!(!m2.join("com/example/ok/1.0.0/ok-1.0.0.pom").exists());
+        assert!(!m2.join("com/example/redir/1.0.0/redir-1.0.0.pom").exists());
+        let seen = stub.stop();
+        // Only the batched requests: ok module, pomonly module (404) + pom, redir module, target module.
+        assert_eq!(seen.len(), 5, "unexpected extra per-URL requests: {seen:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_checksum_from_module_file() {
+        let sha256 = "a".repeat(64);
+        let file = parse_json(&format!(
+            r#"{{"name":"a.aar","sha256":"{}","sha1":"{}"}}"#,
+            sha256.to_uppercase(),
+            "b".repeat(40)
+        ))
+        .unwrap();
+        let cs = checksum_from_module_file(&file).expect("sha256 checksum");
+        assert_eq!(cs.algo, "sha256");
+        assert_eq!(cs.hex, sha256);
+
+        let sha1 = "c".repeat(40);
+        let file = parse_json(&format!(r#"{{"name":"a.jar","sha1":"{sha1}"}}"#)).unwrap();
+        let cs = checksum_from_module_file(&file).expect("sha1 checksum");
+        assert_eq!(cs.algo, "sha1");
+        assert_eq!(cs.hex, sha1);
+
+        // Malformed sha256 falls back to sha1; malformed everything yields None.
+        let file = parse_json(&format!(r#"{{"sha256":"not-hex","sha1":"{sha1}"}}"#)).unwrap();
+        assert_eq!(checksum_from_module_file(&file).unwrap().algo, "sha1");
+        let file = parse_json(r#"{"sha256":"abc","sha1":"zzz"}"#).unwrap();
+        assert!(checksum_from_module_file(&file).is_none());
+    }
+
+    #[test]
+    fn download_verifies_module_checksum_and_aborts_on_mismatch() {
+        let dir = std::env::temp_dir().join(format!("rbuild_dl_verif_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let body = "hello artifact payload";
+        let mut routes = HashMap::new();
+        routes.insert("/artifact.bin".to_string(), (200u16, body.to_string()));
+        let stub = HttpStub::start(routes);
+        let url = format!("{}/artifact.bin", stub.base_url);
+
+        // Matching metadata checksum: file committed, one HTTP request (no sidecar).
+        let dest_ok = dir.join("ok.bin");
+        let expected = ExpectedChecksum {
+            algo: "sha256",
+            hex: sha256_bytes(body.as_bytes()),
+        };
+        let size = download_to_file_resilient(&url, &dest_ok, Some(&expected), true)
+            .expect("download with matching checksum");
+        assert_eq!(size, body.len() as u64);
+        assert_eq!(fs::read_to_string(&dest_ok).unwrap(), body);
+
+        // Mismatched metadata checksum: hard error, no committed file, no temp leftover.
+        let dest_bad = dir.join("bad.bin");
+        let wrong = ExpectedChecksum {
+            algo: "sha256",
+            hex: "0".repeat(64),
+        };
+        let err = download_to_file_resilient(&url, &dest_bad, Some(&wrong), true)
+            .expect_err("mismatch must fail");
+        assert!(err.contains("checksum mismatch"), "{err}");
+        assert!(err.contains("expected sha256"), "{err}");
+        assert!(!dest_bad.exists());
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "ok.bin")
+            .collect();
+        assert!(leftovers.is_empty(), "leftover files: {leftovers:?}");
+        let seen = stub.stop();
+        assert_eq!(seen.len(), 2, "expected no sidecar requests: {seen:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn compares_semantic_versions() {
@@ -2482,21 +3140,54 @@ mod tests {
     fn skips_known_missing_sidecar_suffixes_per_host() {
         let url = "https://repo.maven.apache.org/maven2/a/b/1.0/b-1.0.jar";
         assert_eq!(checksum_host(url), "repo.maven.apache.org");
-        let mut missing = HashSet::new();
-        let all: Vec<&str> = sidecar_suffixes_for(url, &missing)
-            .into_iter()
-            .map(|(s, _, _)| s)
-            .collect();
-        assert_eq!(all, vec![".sha256", ".sha1"]);
-        missing.insert("repo.maven.apache.org|.sha256".to_string());
-        let after: Vec<&str> = sidecar_suffixes_for(url, &missing)
-            .into_iter()
-            .map(|(s, _, _)| s)
-            .collect();
-        assert_eq!(after, vec![".sha1"]);
+        let mut states: HashMap<String, SidecarHostState> = HashMap::new();
+        let suffixes = |u: &str, s: &HashMap<String, SidecarHostState>| -> Vec<&'static str> {
+            sidecar_suffixes_for(u, s)
+                .into_iter()
+                .map(|(suffix, _, _)| suffix)
+                .collect()
+        };
+        assert_eq!(suffixes(url, &states), vec![".sha256", ".sha1"]);
+
+        // A single 404 (or two) does not disable .sha256 for the host.
+        for count in 1..=2u32 {
+            states.insert(
+                "repo.maven.apache.org|.sha256".to_string(),
+                SidecarHostState {
+                    not_found: count,
+                    found: false,
+                },
+            );
+            assert_eq!(
+                suffixes(url, &states),
+                vec![".sha256", ".sha1"],
+                "after {count} 404(s)"
+            );
+        }
+        // Three 404s with no prior success disables the probe for that host+suffix.
+        states.insert(
+            "repo.maven.apache.org|.sha256".to_string(),
+            SidecarHostState {
+                not_found: SIDECAR_MISS_THRESHOLD,
+                found: false,
+            },
+        );
+        assert_eq!(suffixes(url, &states), vec![".sha1"]);
+
+        // Once a host has served the suffix successfully, later 404s (e.g. old
+        // Google Maven artifacts) never disable it.
+        states.insert(
+            "dl.google.com|.sha256".to_string(),
+            SidecarHostState {
+                not_found: 99,
+                found: true,
+            },
+        );
+        let google = "https://dl.google.com/dl/android/maven2/a/b/1.0/b-1.0.aar";
+        assert_eq!(suffixes(google, &states), vec![".sha256", ".sha1"]);
         // Other hosts are unaffected.
-        let other = "https://dl.google.com/dl/android/maven2/a/b/1.0/b-1.0.aar";
-        assert_eq!(sidecar_suffixes_for(other, &missing).len(), 2);
+        let other = "https://example.org/maven2/a/b/1.0/b-1.0.aar";
+        assert_eq!(suffixes(other, &states), vec![".sha256", ".sha1"]);
     }
 
     #[test]

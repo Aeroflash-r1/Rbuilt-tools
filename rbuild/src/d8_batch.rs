@@ -137,6 +137,10 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -178,6 +182,10 @@ public class RbuildD8Daemon {
         }
 
         ExecutorService pool = Executors.newFixedThreadPool(threads);
+        // Reusable bounded pool instead of a new Thread per connection;
+        // synchronous hand-off keeps PING responsive while a batch runs.
+        ThreadPoolExecutor connPool = new ThreadPoolExecutor(
+            2, 32, 60L, TimeUnit.SECONDS, new SynchronousQueue<Runnable>());
         AtomicBoolean running = new AtomicBoolean(true);
         AtomicLong lastActive = new AtomicLong(System.currentTimeMillis());
         AtomicInteger active = new AtomicInteger(0);
@@ -196,7 +204,7 @@ public class RbuildD8Daemon {
                 lastActive.set(System.currentTimeMillis());
                 final Socket client = sock;
                 active.incrementAndGet();
-                Thread worker = new Thread(() -> {
+                Runnable worker = () -> {
                     try (Socket s = client) {
                         s.setSoTimeout(300_000);
                         BufferedReader br = new BufferedReader(
@@ -310,10 +318,16 @@ public class RbuildD8Daemon {
                         active.decrementAndGet();
                         lastActive.set(System.currentTimeMillis());
                     }
-                });
-                worker.start();
+                };
+                try {
+                    connPool.execute(worker);
+                } catch (RejectedExecutionException ree) {
+                    active.decrementAndGet();
+                    try { client.close(); } catch (Throwable ignored) {}
+                }
             }
         } finally {
+            connPool.shutdownNow();
             pool.shutdownNow();
             server.close();
             try {
@@ -708,8 +722,9 @@ fn send_daemon_request_with_progress(
     stream.flush().map_err(|e| e.to_string())?;
 
     let mut reader = BufReader::new(stream);
+    let mut tag = String::new();
     loop {
-        let mut tag = String::new();
+        tag.clear();
         reader
             .read_line(&mut tag)
             .map_err(|e| format!("D8 daemon read failed: {e}"))?;

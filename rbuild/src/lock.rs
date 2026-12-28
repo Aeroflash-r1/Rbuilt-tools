@@ -16,14 +16,19 @@ pub struct FileLock {
     path: PathBuf,
 }
 
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    // A bare filename ("build.lock") has parent Some("") and create_dir_all("") fails.
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create lock directory {}: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
 impl FileLock {
     /// Acquires an exclusive advisory lock, waiting up to `timeout` (`None` waits indefinitely).
     pub fn acquire(path: &Path, label: &str, timeout: Option<Duration>) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!("failed to create lock directory {}: {e}", parent.display())
-            })?;
-        }
+        ensure_parent_dir(path)?;
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -41,7 +46,12 @@ impl FileLock {
                         file,
                         path: path.to_path_buf(),
                     };
-                    lock.write_owner();
+                    lock.write_owner().map_err(|e| {
+                        format!(
+                            "failed to write owner to {label} lock {}: {e}",
+                            path.display()
+                        )
+                    })?;
                     return Ok(lock);
                 }
                 Err(TryLockError::WouldBlock) => {
@@ -68,11 +78,7 @@ impl FileLock {
 
     /// Attempts to acquire the lock without waiting.
     pub fn try_acquire(path: &Path) -> Result<Option<Self>, String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!("failed to create lock directory {}: {e}", parent.display())
-            })?;
-        }
+        ensure_parent_dir(path)?;
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -86,7 +92,9 @@ impl FileLock {
                     file,
                     path: path.to_path_buf(),
                 };
-                lock.write_owner();
+                lock.write_owner().map_err(|e| {
+                    format!("failed to write owner to lock {}: {e}", path.display())
+                })?;
                 Ok(Some(lock))
             }
             Err(TryLockError::WouldBlock) => Ok(None),
@@ -94,11 +102,11 @@ impl FileLock {
         }
     }
 
-    fn write_owner(&mut self) {
-        let _ = self.file.set_len(0);
-        let _ = self.file.seek(SeekFrom::Start(0));
-        let _ = writeln!(self.file, "{}", std::process::id());
-        let _ = self.file.flush();
+    fn write_owner(&mut self) -> Result<(), std::io::Error> {
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        writeln!(self.file, "{}", std::process::id())?;
+        self.file.flush()
     }
 }
 
@@ -136,6 +144,16 @@ mod tests {
         assert!(second.is_ok(), "lock must be reusable after drop");
         drop(second);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ensure_parent_dir_tolerates_bare_filename() {
+        assert!(ensure_parent_dir(Path::new("build.lock")).is_ok());
+        let nested = std::env::temp_dir()
+            .join("rbuild-lock-test")
+            .join("build.lock");
+        assert!(ensure_parent_dir(&nested).is_ok());
+        let _ = fs::remove_dir_all(nested.parent().unwrap());
     }
 
     #[test]

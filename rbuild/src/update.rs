@@ -53,9 +53,44 @@ pub struct VersionCheck {
 }
 
 impl VersionCheck {
+    /// True only when `latest` is strictly newer than `current`.
+    /// A locally pinned newer version must never be treated as an update
+    /// (and silently downgraded by `rbuild update`).
     pub fn has_update(&self) -> bool {
-        self.current != self.latest
+        if self.key == "compose_deps" {
+            return compose_deps_have_update(&self.current, &self.latest);
+        }
+        cmp_versions(&self.latest, &self.current) == std::cmp::Ordering::Greater
     }
+}
+
+/// `current`/`latest` are comma-joined `group:artifact:version` coordinates.
+/// An update exists when any latest coordinate is newer than the same
+/// coordinate in `current` (coordinate sets that differ fall back to `!=`).
+fn compose_deps_have_update(current: &str, latest: &str) -> bool {
+    fn parse_coords(s: &str) -> Vec<(String, String)> {
+        s.split(", ")
+            .filter(|c| !c.is_empty())
+            .filter_map(|c| {
+                let (_, ver) = c.rsplit_once(':')?;
+                Some((c[..c.len() - ver.len() - 1].to_string(), ver.to_string()))
+            })
+            .collect()
+    }
+    let cur = parse_coords(current);
+    let lat = parse_coords(latest);
+    if cur.len() != lat.len() {
+        return current != latest;
+    }
+    for ((c_coord, c_ver), (l_coord, l_ver)) in cur.iter().zip(&lat) {
+        if c_coord != l_coord {
+            return current != latest;
+        }
+        if cmp_versions(l_ver, c_ver) == std::cmp::Ordering::Greater {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -85,11 +120,54 @@ impl UpdatePlan {
     }
 }
 
+/// Extracts an XML attribute value from a tag. The attribute name must be
+/// preceded by whitespace (so `foo_path="…"` does not match `path`) and may
+/// use single or double quotes with optional spacing around `=`.
 fn extract_attr(tag: &str, attr: &str) -> Option<String> {
-    let needle = format!("{attr}=\"");
-    let start = tag.find(&needle)? + needle.len();
-    let end = tag[start..].find('"')? + start;
-    Some(tag[start..end].to_string())
+    let bytes = tag.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = tag[search_from..].find(attr) {
+        let idx = search_from + rel;
+        search_from = idx + attr.len();
+        // Require a whitespace delimiter before the attribute name so that
+        // e.g. `foo_path=` never matches a lookup for `path`.
+        if idx == 0 || !bytes[idx - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let rest = tag[idx + attr.len()..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let mut chars = rest.chars();
+        let Some(quote) = chars.next().filter(|c| *c == '"' || *c == '\'') else {
+            continue;
+        };
+        let value_start = idx + attr.len() + (tag[idx + attr.len()..].len() - rest.len()) + 1;
+        let end_rel = tag[value_start..].find(quote)?;
+        return Some(tag[value_start..value_start + end_rel].to_string());
+    }
+    None
+}
+
+/// True when the package block carries `<channelRef ref="channel-0"/>`
+/// (the stable channel). Compares the parsed attribute exactly, so
+/// `channel-0-canary` and other non-stable channels are rejected,
+/// regardless of quote style.
+fn has_stable_channel(block: &str) -> bool {
+    let mut pos = 0usize;
+    while let Some(rel) = block[pos..].find("<channelRef") {
+        let start = pos + rel;
+        let Some(gt_rel) = block[start..].find('>') else {
+            return false;
+        };
+        let gt = start + gt_rel;
+        if extract_attr(&block[start..=gt], "ref").as_deref() == Some("channel-0") {
+            return true;
+        }
+        pos = gt + 1;
+    }
+    false
 }
 
 fn extract_tag_text(block: &str, tag: &str) -> Option<String> {
@@ -133,10 +211,10 @@ pub fn parse_sdk_repo(xml: &str) -> SdkRepoVersions {
         let end = gt + 1 + end_rel;
         let block = &xml[gt + 1..end];
         pos = end + "</remotePackage>".len();
-        if open_tag.contains("obsolete=\"true\"") {
+        if extract_attr(open_tag, "obsolete").as_deref() == Some("true") {
             continue;
         }
-        if block.contains("<channelRef") && !block.contains("<channelRef ref=\"channel-0\"") {
+        if block.contains("<channelRef") && !has_stable_channel(block) {
             continue;
         }
         let Some(path) = extract_attr(open_tag, "path") else {
@@ -276,7 +354,8 @@ pub fn fetch_latest_versions(current: &EcosystemVersions) -> Result<LatestVersio
                 .to_string(),
         );
     }
-    let ksp2 = fetch_latest_maven_version(KSP_GROUP, KSP_ARTIFACT, &current.default_repos, false)?;
+    // Stable-only: never pin a KSP prerelease (e.g. 2.3.20-alpha) as the default.
+    let ksp2 = fetch_latest_maven_version(KSP_GROUP, KSP_ARTIFACT, &current.default_repos, true)?;
     let mut compose = Vec::new();
     for (group, artifact) in COMPOSE_ARTIFACTS {
         match fetch_latest_maven_version(group, artifact, &current.default_repos, true)? {
@@ -316,7 +395,25 @@ fn ksp_language_from_version(version: &str) -> Option<String> {
 }
 
 fn toml_quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7F => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn toml_array(items: &[String]) -> String {
@@ -419,30 +516,100 @@ pub fn build_plan(
     })
 }
 
+/// Returns the trailing `# comment` of a TOML value (after `=`), ignoring `#`
+/// characters inside basic/literal strings, or an empty string when absent.
+fn toml_inline_comment(after_eq: &str) -> String {
+    let mut in_basic = false;
+    let mut in_literal = false;
+    let mut escaped = false;
+    for (i, c) in after_eq.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_basic {
+            if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_basic = false;
+            }
+            continue;
+        }
+        if in_literal {
+            if c == '\'' {
+                in_literal = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_basic = true,
+            '\'' => in_literal = true,
+            '#' => return after_eq[i..].trim_end().to_string(),
+            _ => {}
+        }
+    }
+    String::new()
+}
+
 /// Updates managed keys in existing content while preserving comments and unmanaged keys.
+///
+/// Managed keys live in the root table (before any `[table]` header): lines under a
+/// table are never rewritten, inline comments and leading indentation are preserved,
+/// and keys that are missing entirely are inserted before the first table header so
+/// they still land in the root table.
 pub fn merge_versions_toml(existing: &str, updates: &[&VersionCheck]) -> String {
     let mut lines: Vec<String> = existing.lines().map(|s| s.to_string()).collect();
     let mut seen = vec![false; updates.len()];
     if lines.is_empty() {
         lines.push("# rbuild tool versions (updated by `rbuild update`)".to_string());
     }
-    for line in &mut lines {
+    let mut in_root = true;
+    let mut first_table_idx: Option<usize> = None;
+    for (line_idx, line) in lines.iter_mut().enumerate() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.starts_with('[') {
+            in_root = false;
+            if first_table_idx.is_none() {
+                first_table_idx = Some(line_idx);
+            }
             continue;
         }
-        let Some((key, _)) = trimmed.split_once('=') else {
+        if !in_root || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
             continue;
         };
         let key = key.trim();
         if let Some(idx) = updates.iter().position(|u| u.key == key) {
-            *line = format!("{} = {}", updates[idx].key, updates[idx].toml_value);
+            let indent_len = line.len() - line.trim_start().len();
+            let indent = &line[..indent_len];
+            let comment = toml_inline_comment(value);
+            *line = if comment.is_empty() {
+                format!("{indent}{} = {}", updates[idx].key, updates[idx].toml_value)
+            } else {
+                format!(
+                    "{indent}{} = {} {}",
+                    updates[idx].key, updates[idx].toml_value, comment
+                )
+            };
             seen[idx] = true;
         }
     }
-    for (idx, u) in updates.iter().enumerate() {
-        if !seen[idx] {
-            lines.push(format!("{} = {}", u.key, u.toml_value));
+    let missing: Vec<String> = updates
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !seen[*idx])
+        .map(|(_, u)| format!("{} = {}", u.key, u.toml_value))
+        .collect();
+    if !missing.is_empty() {
+        match first_table_idx {
+            Some(idx) => {
+                for (offset, new_line) in missing.into_iter().enumerate() {
+                    lines.insert(idx + offset, new_line);
+                }
+            }
+            None => lines.extend(missing),
         }
     }
     let mut out = lines.join("\n");
@@ -928,6 +1095,108 @@ mod tests {
         assert_eq!(cfg.ksp2_version, "2.3.20");
         assert_eq!(cfg.jvm_target, "17");
         assert_eq!(cfg.compose_deps.len(), 2);
+    }
+
+    fn version_check(key: &'static str, current: &str, latest: &str) -> VersionCheck {
+        VersionCheck {
+            label: key.to_string(),
+            key,
+            current: current.to_string(),
+            latest: latest.to_string(),
+            toml_value: String::new(),
+        }
+    }
+
+    #[test]
+    fn has_update_never_treats_older_downstream_as_update() {
+        // Locally pinned newer version: upstream older default is NOT an update.
+        assert!(!version_check("ksp2_version", "9.9.9", "2.3.16").has_update());
+        assert!(!version_check("ksp2_version", "2.3.16", "2.3.16").has_update());
+        assert!(version_check("ksp2_version", "2.3.16", "2.3.20").has_update());
+        assert!(!version_check("target_sdk", "38", "37").has_update());
+        // Compose coords are compared per-coordinate, not as one blob.
+        let pinned =
+            "androidx.activity:activity-compose:9.9.9, androidx.compose.material3:material3:9.9.9";
+        let upstream =
+            "androidx.activity:activity-compose:1.13.1, androidx.compose.material3:material3:1.5.0";
+        assert!(!version_check("compose_deps", pinned, upstream).has_update());
+        assert!(version_check("compose_deps", upstream, pinned).has_update());
+    }
+
+    #[test]
+    fn merge_is_section_aware_and_preserves_inline_comments() {
+        let existing = "ksp2_version = \"2.3.16\" # pinned by hand\n[tool.rbuild]\nksp2_version = \"0.0.1\" # table copy must stay\n";
+        let checks = [VersionCheck {
+            label: "ksp2".to_string(),
+            key: "ksp2_version",
+            current: "2.3.16".to_string(),
+            latest: "2.3.20".to_string(),
+            toml_value: "\"2.3.20\"".to_string(),
+        }];
+        let refs: Vec<&VersionCheck> = checks.iter().collect();
+        let merged = merge_versions_toml(existing, &refs);
+        assert!(
+            merged.contains("ksp2_version = \"2.3.20\" # pinned by hand"),
+            "{merged}"
+        );
+        assert!(
+            merged.contains("ksp2_version = \"0.0.1\" # table copy must stay"),
+            "{merged}"
+        );
+        assert!(merged.contains("[tool.rbuild]"), "{merged}");
+    }
+
+    #[test]
+    fn merge_inserts_missing_keys_before_first_table() {
+        let existing = "[tool.rbuild]\nfoo = 1\n";
+        let checks = [VersionCheck {
+            label: "target_sdk".to_string(),
+            key: "target_sdk",
+            current: "37".to_string(),
+            latest: "38".to_string(),
+            toml_value: "38".to_string(),
+        }];
+        let refs: Vec<&VersionCheck> = checks.iter().collect();
+        let merged = merge_versions_toml(existing, &refs);
+        let root_pos = merged.find("target_sdk = 38").expect("inserted");
+        let table_pos = merged.find("[tool.rbuild]").expect("table");
+        assert!(root_pos < table_pos, "{merged}");
+    }
+
+    #[test]
+    fn toml_quote_escapes_control_characters() {
+        assert_eq!(toml_quote("a\nb\rc\td"), "\"a\\nb\\rc\\td\"");
+        assert_eq!(toml_quote("x\"y\\z"), "\"x\\\"y\\\\z\"");
+        assert_eq!(toml_quote("\u{0001}"), "\"\\u0001\"");
+    }
+
+    #[test]
+    fn sdk_repo_parsing_is_exact_about_attrs_and_channel() {
+        let xml = r#"<sdk:sdk-repository>
+          <remotePackage foo_path="build-tools;99.0.0" path="build-tools;37.0.0">
+            <channelRef ref="channel-0-canary"/>
+          </remotePackage>
+          <remotePackage path="build-tools;38.0.0">
+            <channelRef ref='channel-0'/>
+          </remotePackage>
+          <remotePackage path="platforms;android-37.2">
+            <channelRef ref="channel-1"/>
+          </remotePackage>
+        </sdk:sdk-repository>"#;
+        let sdk = parse_sdk_repo(xml);
+        // 99.0.0 was only in foo_path and on a canary channel; the stable
+        // single-quoted channel-0 package (38.0.0) is the newest stable.
+        assert_eq!(sdk.build_tools.expect("bt").version, "38.0.0");
+        // channel-1 platform is not stable-channel, so no platform is offered.
+        assert!(sdk.platform.is_none());
+        assert_eq!(
+            extract_attr(r#"<remotePackage foo_path="x" path="y"/>"#, "path").as_deref(),
+            Some("y")
+        );
+        assert_eq!(
+            extract_attr("<remotePackage path='y'/>", "path").as_deref(),
+            Some("y")
+        );
     }
 
     #[cfg(unix)]

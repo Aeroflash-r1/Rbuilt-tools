@@ -1,9 +1,11 @@
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::deflate::{deflate_raw, should_store_uncompressed, DeflateLevel};
 use crate::versions::cpu_worker_count;
@@ -41,6 +43,125 @@ fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
 
 fn crc32(bytes: &[u8]) -> u32 {
     !crc32_update(0xFFFF_FFFF, bytes)
+}
+
+/// Creates the parent directory of `path`, treating a bare filename
+/// (`"app.apk"`, whose parent is `Some("")`) as "current directory".
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format_io("create output dir", parent, e))?;
+    }
+    Ok(())
+}
+
+/// Returns a unique sibling temp path for atomic output (`<name>.tmp.<pid>.<n>.<nanos>`),
+/// so concurrent writers never clobber each other's in-progress archive.
+fn unique_tmp_path_for(path: &Path) -> PathBuf {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("archive");
+    let tmp_name = format!("{stem}.tmp.{}.{n}.{nanos}", std::process::id());
+    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    }
+}
+
+/// Deletes the temp file on drop unless the writer committed it via rename,
+/// so failed builds never leave a partial archive (or stale `.tmp`) behind.
+struct TempFileGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            committed: false,
+        }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Rejects ZIP entry names that are empty, absolute, contain backslashes or
+/// control characters, or have empty/`.`/`..` path segments (traversal).
+fn validate_zip_entry_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("ZIP entry name must not be empty".to_string());
+    }
+    let bytes = name.as_bytes();
+    if name.starts_with('/')
+        || name.starts_with('\\')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.chars().any(|c| (c as u32) < 0x20)
+        || (bytes.len() >= 2 && bytes[1] == b':')
+        || name
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!("Unsafe ZIP entry name '{name}'"));
+    }
+    Ok(())
+}
+
+/// Validates every entry name and rejects duplicates within the batch itself.
+fn validate_zip_entry_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), String> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for name in names {
+        validate_zip_entry_name(name)?;
+        if !seen.insert(name) {
+            return Err(format!("Duplicate ZIP entry name '{name}'"));
+        }
+    }
+    Ok(())
+}
+
+/// Extra-field ID used for alignment padding in local headers (unknown to
+/// readers, skipped via its declared length like any other extra subfield).
+const ALIGN_EXTRA_ID: u16 = 0xD935;
+
+/// Computes the local-header extra-field length needed so a STOREd payload
+/// starts at `alignment` in the file. Returns 0 when no padding is required
+/// (payload already aligned, or no alignment requested). Padding shorter
+/// than a 4-byte extra subfield header is bumped by one alignment period.
+fn store_alignment_extra_len(
+    current_pos: u64,
+    name_len: u16,
+    alignment: u64,
+) -> Result<u16, String> {
+    if alignment == 0 {
+        return Ok(0);
+    }
+    let data_start = current_pos + 30 + name_len as u64;
+    let rem = data_start % alignment;
+    if rem == 0 {
+        return Ok(0);
+    }
+    let mut pad = alignment - rem;
+    if pad < 4 {
+        pad += alignment;
+    }
+    u16::try_from(pad).map_err(|_| "ZIP alignment padding exceeds 64 KiB".to_string())
 }
 
 fn crc32_and_len_file(path: &Path) -> Result<(u32, u32), String> {
@@ -143,16 +264,12 @@ pub fn append_files_to_apk_with_level(
     entries: &[(String, PathBuf)],
     level: DeflateLevel,
 ) -> Result<AppendStats, String> {
-    let same_path = base_apk == out_apk
-        || fs::canonicalize(base_apk)
-            .ok()
-            .zip(fs::canonicalize(out_apk).ok())
-            .is_some_and(|(a, b)| a == b);
-    let write_target = if same_path {
-        out_apk.with_extension("apk.tmp")
-    } else {
-        out_apk.to_path_buf()
-    };
+    validate_zip_entry_names(entries.iter().map(|(name, _)| name.as_str()))?;
+    // Always write to a unique sibling temp file and rename over the output
+    // on success: concurrent runs cannot clobber each other, and a failed
+    // write leaves any pre-existing output APK untouched.
+    let write_target = unique_tmp_path_for(out_apk);
+    let mut tmp_guard = TempFileGuard::new(write_target.clone());
 
     let mut base_file = File::open(base_apk)
         .map_err(|e| format!("failed to open base APK {}: {e}", base_apk.display()))?;
@@ -235,14 +352,11 @@ pub fn append_files_to_apk_with_level(
         norm_cursor = norm_cursor + 46 + name_len + extra_len + comment_len;
     }
 
-    if let Some(parent) = write_target.parent() {
-        fs::create_dir_all(parent).map_err(|e| format_io("create output dir", parent, e))?;
-    }
+    ensure_parent_dir(&write_target)?;
     let mut out_file = OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(&write_target)
         .map_err(|e| format_io("open output APK", &write_target, e))?;
 
@@ -317,7 +431,14 @@ pub fn append_files_to_apk_with_level(
         thread::scope(|s| {
             for _ in 0..workers {
                 s.spawn(|| loop {
-                    if first_err.lock().map(|g| g.is_some()).unwrap_or(false) {
+                    // Recover poisoned guards instead of treating them as
+                    // "no error"/"missing entry": a panicking worker must
+                    // surface its real error, not a misleading one downstream.
+                    if first_err
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some()
+                    {
                         break;
                     }
                     let idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -371,15 +492,15 @@ pub fn append_files_to_apk_with_level(
                     })();
                     match res {
                         Ok(entry) => {
-                            if let Ok(mut slot) = prepared_slots[idx].lock() {
-                                *slot = Some(entry);
-                            }
+                            let mut slot = prepared_slots[idx]
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            *slot = Some(entry);
                         }
                         Err(err) => {
-                            if let Ok(mut g) = first_err.lock() {
-                                if g.is_none() {
-                                    *g = Some(err);
-                                }
+                            let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.is_none() {
+                                *g = Some(err);
                             }
                             break;
                         }
@@ -388,7 +509,7 @@ pub fn append_files_to_apk_with_level(
             }
         });
     }
-    if let Some(err) = first_err.into_inner().ok().flatten() {
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(err);
     }
 
@@ -400,8 +521,8 @@ pub fn append_files_to_apk_with_level(
     for (idx, (zip_name, file_path)) in entries.iter().enumerate() {
         let prepared = prepared_slots[idx]
             .lock()
-            .ok()
-            .and_then(|mut g| g.take())
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
             .ok_or_else(|| format!("internal error: missing prepared entry for {zip_name}"))?;
         let uncompressed_size = prepared.uncompressed_size;
         let local_offset = u32::try_from(current_pos)
@@ -430,6 +551,26 @@ pub fn append_files_to_apk_with_level(
         // UTF-8 flag bit 11.
         let flags: u16 = 0x0800;
 
+        // STOREd payloads are aligned via a local extra-field padding
+        // subfield: native libs to 16 KiB (ELF page alignment), everything
+        // else stored to 4 KiB. The (later) zipalign pass keeps these valid.
+        let alignment: u64 = if method == 0 {
+            if zip_name.to_ascii_lowercase().ends_with(".so") {
+                16_384
+            } else {
+                4_096
+            }
+        } else {
+            0
+        };
+        let extra_len = store_alignment_extra_len(current_pos, name_len, alignment)?;
+        let mut extra_bytes: Vec<u8> = Vec::new();
+        if extra_len >= 4 {
+            extra_bytes.extend_from_slice(&ALIGN_EXTRA_ID.to_le_bytes());
+            extra_bytes.extend_from_slice(&(extra_len - 4).to_le_bytes());
+            extra_bytes.resize(extra_len as usize, 0);
+        }
+
         // Local file header
         local_hdr_buf.clear();
         local_hdr_buf.extend_from_slice(&LOCAL_HEADER_SIG.to_le_bytes());
@@ -442,8 +583,9 @@ pub fn append_files_to_apk_with_level(
         local_hdr_buf.extend_from_slice(&compressed_size.to_le_bytes());
         local_hdr_buf.extend_from_slice(&uncompressed_size.to_le_bytes());
         local_hdr_buf.extend_from_slice(&name_len.to_le_bytes());
-        local_hdr_buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        local_hdr_buf.extend_from_slice(&extra_len.to_le_bytes()); // extra len (alignment padding)
         local_hdr_buf.extend_from_slice(name_bytes);
+        local_hdr_buf.extend_from_slice(&extra_bytes);
         out_writer
             .write_all(&local_hdr_buf)
             .map_err(|e| format_io("write local header", &write_target, e))?;
@@ -515,9 +657,8 @@ pub fn append_files_to_apk_with_level(
     drop(out_writer);
     drop(out_file);
 
-    if same_path {
-        fs::rename(&write_target, out_apk).map_err(|e| format_io("replace APK", out_apk, e))?;
-    }
+    fs::rename(&write_target, out_apk).map_err(|e| format_io("replace APK", out_apk, e))?;
+    tmp_guard.commit();
     Ok(stats)
 }
 
@@ -527,6 +668,7 @@ fn format_io(action: &str, path: &Path, err: io::Error) -> String {
 
 /// Encodes a deterministic ZIP archive (STORE method, fixed DOS timestamp) in memory.
 pub fn encode_zip_entries_bytes(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    validate_zip_entry_names(entries.iter().map(|(name, _)| name.as_str()))?;
     let mut out = Vec::with_capacity(65_536);
     let mut cd = Vec::new();
     let total_entries = u16::try_from(entries.len())
@@ -602,9 +744,7 @@ pub fn encode_zip_entries_bytes(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>
 #[allow(dead_code)]
 pub fn write_zip_entries(out_zip: &Path, entries: &[(String, Vec<u8>)]) -> Result<(), String> {
     let out = encode_zip_entries_bytes(entries)?;
-    if let Some(parent) = out_zip.parent() {
-        fs::create_dir_all(parent).map_err(|e| format_io("create output dir", parent, e))?;
-    }
+    ensure_parent_dir(out_zip)?;
     fs::write(out_zip, &out).map_err(|e| format_io("write ZIP", out_zip, e))?;
     Ok(())
 }
@@ -612,21 +752,11 @@ pub fn write_zip_entries(out_zip: &Path, entries: &[(String, Vec<u8>)]) -> Resul
 /// Writes a deterministic STORE-only ZIP archive (fixed DOS timestamp) while streaming file
 /// payloads from disk, so `.aab` assembly uses bounded memory regardless of bundle size.
 pub fn write_file_zip_entries(out_zip: &Path, entries: &[(String, PathBuf)]) -> Result<(), String> {
-    if let Some(parent) = out_zip.parent() {
-        fs::create_dir_all(parent).map_err(|e| format_io("create output dir", parent, e))?;
-    }
+    validate_zip_entry_names(entries.iter().map(|(name, _)| name.as_str()))?;
+    ensure_parent_dir(out_zip)?;
     let total_entries = u16::try_from(entries.len())
         .map_err(|_| "Too many entries for standard ZIP archive".to_string())?;
-    let tmp_name = format!(
-        "{}.tmp.{}",
-        out_zip
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("archive"),
-        std::process::id()
-    );
-    let tmp = out_zip.with_file_name(tmp_name);
-    let _ = fs::remove_file(&tmp);
+    let tmp = unique_tmp_path_for(out_zip);
     let file = OpenOptions::new()
         .create_new(true)
         .read(true)
@@ -994,6 +1124,95 @@ mod tests {
         assert_eq!(decoded[0].1, a_data);
         assert_eq!(decoded[1].0, "dir/b.bin");
         assert_eq!(decoded[1].1, b_data);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_unsafe_and_duplicate_entry_names() {
+        for bad in [
+            "",
+            "/abs/path",
+            "../evil",
+            "a/../b",
+            "a/./b",
+            "a//b",
+            "a\\b",
+            "C:/evil",
+        ] {
+            assert!(
+                validate_zip_entry_name(bad).is_err(),
+                "expected rejection of {bad:?}"
+            );
+        }
+        for good in [
+            "classes.dex",
+            "lib/arm64-v8a/libdemo.so",
+            "res/raw/a-b_c.txt",
+        ] {
+            assert!(
+                validate_zip_entry_name(good).is_ok(),
+                "expected acceptance of {good:?}"
+            );
+        }
+        // Duplicates within the incoming batch are rejected by every writer.
+        let dup_bytes = vec![
+            ("a.txt".to_string(), b"x".to_vec()),
+            ("a.txt".to_string(), b"y".to_vec()),
+        ];
+        assert!(encode_zip_entries_bytes(&dup_bytes).is_err());
+        assert!(ensure_parent_dir(Path::new("bare.apk")).is_ok());
+    }
+
+    #[test]
+    fn stored_native_lib_payload_is_16k_aligned() {
+        let tmp =
+            std::env::temp_dir().join(format!("rbuild-zip-align-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let base_zip =
+            encode_zip_entries_bytes(&[("AndroidManifest.xml".to_string(), b"m".to_vec())])
+                .expect("encode base");
+        let base_path = tmp.join("base.apk");
+        let so_path = tmp.join("libdemo.so");
+        let out_path = tmp.join("out.apk");
+        fs::write(&base_path, &base_zip).expect("write base");
+        fs::write(&so_path, vec![b'A'; 8192]).expect("write so");
+        append_files_to_apk_with_level(
+            &base_path,
+            &out_path,
+            &[("lib/arm64-v8a/libdemo.so".to_string(), so_path)],
+            DeflateLevel::Fast,
+        )
+        .expect("append");
+
+        let out = fs::read(&out_path).expect("read out");
+        let eocd = find_eocd(&out).expect("eocd");
+        let mut cursor = read_u32_le(&out, eocd + 16).expect("cd_off") as usize;
+        let count = read_u16_le(&out, eocd + 10).expect("count") as usize;
+        let mut found = false;
+        for _ in 0..count {
+            let nl = read_u16_le(&out, cursor + 28).expect("nl") as usize;
+            let name = std::str::from_utf8(&out[cursor + 46..cursor + 46 + nl])
+                .expect("utf8")
+                .to_string();
+            if name == "lib/arm64-v8a/libdemo.so" {
+                found = true;
+                let loff = read_u32_le(&out, cursor + 42).expect("loff") as usize;
+                let lnl = read_u16_le(&out, loff + 26).expect("lnl") as usize;
+                let lel = read_u16_le(&out, loff + 28).expect("lel") as usize;
+                let data_start = loff + 30 + lnl + lel;
+                assert_eq!(
+                    data_start % 16_384,
+                    0,
+                    "stored .so payload must be 16 KiB aligned"
+                );
+                assert!(lel >= 4, "alignment padding needs a full extra subfield");
+            }
+            let el = read_u16_le(&out, cursor + 30).expect("el") as usize;
+            let cl = read_u16_le(&out, cursor + 32).expect("cl") as usize;
+            cursor += 46 + nl + el + cl;
+        }
+        assert!(found);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

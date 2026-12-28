@@ -345,16 +345,18 @@ impl CasCache {
     }
 
     fn entry_dir(&self, key: &str) -> PathBuf {
-        let prefix = &key[..2.min(key.len())];
-        self.root.join("actions").join(prefix).join(key)
+        let component = cas_key_component(key);
+        let prefix = component.get(..2).unwrap_or("xx");
+        self.root.join("actions").join(prefix).join(component)
     }
 
     fn key_lock_path(&self, key: &str) -> PathBuf {
-        let prefix = &key[..2.min(key.len())];
+        let component = cas_key_component(key);
+        let prefix = component.get(..2).unwrap_or("xx");
         self.root
             .join("actions")
             .join(prefix)
-            .join(format!("{key}.lock"))
+            .join(format!("{component}.lock"))
     }
 
     /// Restores a cached directory snapshot into `dest_dir`. Returns `Ok(true)` on cache hit.
@@ -445,29 +447,113 @@ impl CasCache {
         Ok(())
     }
 
-    fn try_pull_remote(&self, _key: &str, entry_dir: &Path) -> bool {
+    fn try_pull_remote(&self, key: &str, entry_dir: &Path) -> bool {
         let Some(ref remote) = self.remote else {
             return false;
         };
         if remote.offline {
             return false;
         }
-        let url = format!(
-            "{}/actions/{_key}.zip",
-            remote.base_url.trim_end_matches('/')
-        );
-        let mut cmd = Command::new("curl");
-        cmd.args(["-fsSL", "--connect-timeout", "3", "--max-time", "20"]);
-        if let Some(token) = remote_cache_token() {
-            cmd.arg("-H").arg(format!("Authorization: Bearer {token}"));
+        if !remote_base_url_allowed(&remote.base_url) {
+            eprintln!(
+                "warning: ignoring remote CAS URL with unsupported scheme (expected http:// or https://): {}",
+                remote.base_url
+            );
+            return false;
         }
-        let Ok(out) = cmd.arg(&url).output() else {
+        let url = format!(
+            "{}/actions/{}.zip",
+            remote.base_url.trim_end_matches('/'),
+            cas_key_component(key)
+        );
+        // Download to a temp file (bounded by --max-filesize and re-checked
+        // below) instead of buffering the whole response in memory.
+        let Some(parent) = entry_dir.parent() else {
             return false;
         };
-        if !out.status.success() {
+        if fs::create_dir_all(parent).is_err() {
             return false;
         }
-        let Ok(entries) = read_zip_stored_entries(&out.stdout) else {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let download_path = parent.join(format!(
+            "{}.pull.{}.{nanos}.zip",
+            entry_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("entry"),
+            std::process::id()
+        ));
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-fsSL",
+            "--connect-timeout",
+            "3",
+            "--max-time",
+            "120",
+            "--max-filesize",
+            &MAX_REMOTE_CAS_BYTES.to_string(),
+            "-o",
+        ])
+        .arg(&download_path);
+        // The bearer token goes through curl's config file (stdin), never
+        // through argv where every local process could read it via /proc.
+        let token_config = match remote_cache_token() {
+            Some(token) => match curl_header_config(&token) {
+                Some(cfg) => Some(cfg),
+                None => {
+                    eprintln!(
+                        "warning: ignoring RBUILD_REMOTE_CACHE_TOKEN with characters that cannot be sent safely"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        if token_config.is_some() {
+            cmd.arg("--config").arg("-").stdin(Stdio::piped());
+        }
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = match cmd.arg(&url).spawn() {
+            Ok(child) => child,
+            Err(_) => {
+                let _ = fs::remove_file(&download_path);
+                return false;
+            }
+        };
+        if let Some(cfg) = &token_config {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(cfg.as_bytes());
+            }
+        }
+        let status_ok = child.wait().map(|s| s.success()).unwrap_or(false);
+        if !status_ok {
+            // Includes ordinary cache misses (HTTP 404) — stay quiet.
+            let _ = fs::remove_file(&download_path);
+            return false;
+        }
+        let downloaded_len = fs::metadata(&download_path)
+            .map(|m| m.len())
+            .unwrap_or(u64::MAX);
+        if downloaded_len > MAX_REMOTE_CAS_BYTES {
+            eprintln!(
+                "warning: remote CAS entry for {} exceeds {MAX_REMOTE_CAS_BYTES} bytes; ignoring",
+                cas_key_component(key)
+            );
+            let _ = fs::remove_file(&download_path);
+            return false;
+        }
+        let zip_bytes = match fs::read(&download_path) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let _ = fs::remove_file(&download_path);
+                return false;
+            }
+        };
+        let _ = fs::remove_file(&download_path);
+        let Ok(entries) = read_zip_stored_entries(&zip_bytes) else {
             return false;
         };
         if !verify_cas_manifest(&entries) {
@@ -529,8 +615,16 @@ impl CasCache {
         if !remote.push || remote.offline {
             return;
         }
+        let component = cas_key_component(key);
+        if !remote_base_url_allowed(&remote.base_url) {
+            eprintln!(
+                "warning: remote CAS push skipped for {component}: unsupported URL scheme (expected http:// or https://)"
+            );
+            return;
+        }
         let mut entries = Vec::new();
-        if collect_zip_dir(entry_dir, entry_dir, &mut entries).is_err() {
+        if let Err(e) = collect_zip_dir(entry_dir, entry_dir, &mut entries) {
+            eprintln!("warning: remote CAS push skipped for {component}: failed to collect cache entry: {e}");
             return;
         }
         entries.push((
@@ -538,11 +632,23 @@ impl CasCache {
             build_cas_manifest(&entries).into_bytes(),
         ));
         entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let Ok(bytes) = encode_zip_entries_bytes(&entries) else {
-            return;
+        let bytes = match encode_zip_entries_bytes(&entries) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!(
+                    "warning: remote CAS push skipped for {component}: failed to encode ZIP: {e}"
+                );
+                return;
+            }
         };
+        if bytes.len() as u64 > MAX_REMOTE_CAS_BYTES {
+            eprintln!(
+                "warning: remote CAS push skipped for {component}: entry exceeds {MAX_REMOTE_CAS_BYTES} bytes"
+            );
+            return;
+        }
         let url = format!(
-            "{}/actions/{key}.zip",
+            "{}/actions/{component}.zip",
             remote.base_url.trim_end_matches('/')
         );
         let mut cmd = Command::new("curl");
@@ -553,26 +659,91 @@ impl CasCache {
             "--connect-timeout",
             "3",
             "--max-time",
-            "20",
+            "120",
             "--data-binary",
             "@-",
         ]);
+        // Bearer token via a private (0600) curl config file passed with
+        // --config, never via argv (`ps` / /proc/<pid>/cmdline). stdin is
+        // already used for the upload payload, so `--config -` cannot be
+        // used here the way the pull path uses it.
+        let mut token_config_path: Option<PathBuf> = None;
         if let Some(token) = remote_cache_token() {
-            cmd.arg("-H").arg(format!("Authorization: Bearer {token}"));
+            match curl_header_config(&token) {
+                Some(cfg) => {
+                    let nanos = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let cfg_path = env::temp_dir()
+                        .join(format!("rbuild-curl-config.{}.{nanos}", std::process::id()));
+                    match write_private_token_config(&cfg_path, &cfg) {
+                        Ok(()) => {
+                            cmd.arg("--config").arg(&cfg_path);
+                            token_config_path = Some(cfg_path);
+                        }
+                        Err(e) => {
+                            eprintln!("warning: remote CAS push for {component} proceeding without token: failed to write curl config: {e}");
+                        }
+                    }
+                }
+                None => {
+                    eprintln!("warning: remote CAS push for {component} proceeding without token: RBUILD_REMOTE_CACHE_TOKEN contains characters that cannot be sent safely");
+                }
+            }
         }
-        let Ok(mut child) = cmd
+        let mut child = match cmd
             .arg(&url)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-        else {
-            return;
+        {
+            Ok(child) => child,
+            Err(e) => {
+                if let Some(p) = &token_config_path {
+                    let _ = fs::remove_file(p);
+                }
+                eprintln!(
+                    "warning: remote CAS push failed for {component}: failed to run curl: {e}"
+                );
+                return;
+            }
         };
+        let mut write_err: Option<std::io::Error> = None;
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&bytes);
+            if let Err(e) = stdin.write_all(&bytes) {
+                write_err = Some(e);
+            }
         }
-        let _ = child.wait();
+        let output = child.wait_with_output();
+        if let Some(p) = &token_config_path {
+            let _ = fs::remove_file(p);
+        }
+        if let Some(e) = write_err {
+            eprintln!(
+                "warning: remote CAS push failed for {component}: failed to upload data: {e}"
+            );
+            return;
+        }
+        match output {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stderr = stderr.trim();
+                if stderr.is_empty() {
+                    eprintln!(
+                        "warning: remote CAS push failed for {component}: curl exited with {}",
+                        out.status
+                    );
+                } else {
+                    eprintln!("warning: remote CAS push failed for {component}: curl exited with {}: {stderr}", out.status);
+                }
+            }
+            Err(e) => {
+                eprintln!("warning: remote CAS push failed for {component}: {e}");
+            }
+        }
     }
 
     pub fn clear(&self) -> Result<(), String> {
@@ -592,6 +763,68 @@ fn remote_cache_token() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Upper bound for a single remote CAS ZIP (pull download and push upload).
+const MAX_REMOTE_CAS_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Only http(s) remote cache URLs are used; anything else (`file://`,
+/// `ftp://`, … accepted by curl) is rejected before any request is made.
+fn remote_base_url_allowed(base_url: &str) -> bool {
+    let lower = base_url.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+/// A CAS key is normally a 64-char SHA-256 hex digest. Any other key is
+/// mapped to the SHA-256 of its bytes so the resulting path component is
+/// always a short ASCII name: slicing/using the raw key could panic on a
+/// multi-byte char boundary or escape the cache root via `/`/`..`.
+fn cas_key_component(key: &str) -> String {
+    let safe = !key.is_empty()
+        && key.len() <= 128
+        && !key.starts_with('.')
+        && !key.contains("..")
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
+    if safe {
+        key.to_string()
+    } else {
+        sha256_bytes(key.as_bytes())
+    }
+}
+
+/// Builds a curl config-file snippet carrying the bearer token. Tokens with
+/// control characters, quotes, or backslashes are rejected rather than
+/// escaped ambiguously.
+fn curl_header_config(token: &str) -> Option<String> {
+    if token.is_empty()
+        || token
+            .chars()
+            .any(|c| c.is_control() || c == '"' || c == '\\')
+    {
+        return None;
+    }
+    Some(format!("header = \"Authorization: Bearer {token}\"\n"))
+}
+
+/// Writes curl config contents to a fresh file with owner-only permissions
+/// (0600 on Unix) so the token is not readable by other local users.
+fn write_private_token_config(path: &Path, contents: &str) -> Result<(), std::io::Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(contents.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, contents)
+    }
 }
 
 fn safe_zip_rel_path(rel: &str) -> bool {
@@ -942,7 +1175,6 @@ mod tests {
         let base =
             std::env::temp_dir().join(format!("rbuild_test_cas_remote_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        let remote_root = base.join("remote");
         let local_root = base.join("local");
         let key = "a".repeat(64);
         let entries = vec![
@@ -955,12 +1187,54 @@ mod tests {
             build_cas_manifest(&entries).into_bytes(),
         ));
         let zip = encode_zip_entries_bytes(&zentries).expect("zip");
-        let remote_file = remote_root.join("actions").join(format!("{key}.zip"));
-        fs::create_dir_all(remote_file.parent().unwrap()).unwrap();
-        fs::write(&remote_file, &zip).unwrap();
 
+        // Serve the two ZIPs over a tiny local HTTP stub (remote CAS is
+        // http/https only) and capture request headers to prove the bearer
+        // token is sent (via curl config/stdin, not argv).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let port = listener.local_addr().unwrap().port();
+        let zip_for_server = zip.clone();
+        // The tampered ZIP is written after the first restore below; the
+        // server reads bodies from this shared slot per-request order.
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(vec![zip_for_server]));
+        let bodies_for_server = bodies.clone();
+        let server = thread::spawn(move || {
+            let mut requests: Vec<String> = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut raw: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+                requests.push(String::from_utf8_lossy(&raw).to_string());
+                let body = {
+                    let guard = bodies_for_server.lock().unwrap();
+                    guard.first().cloned().unwrap_or_default()
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+                // Rotate to the next prepared body for the following request.
+                let mut guard = bodies_for_server.lock().unwrap();
+                if !guard.is_empty() {
+                    guard.remove(0);
+                }
+            }
+            requests
+        });
+
+        std::env::set_var("RBUILD_REMOTE_CACHE_TOKEN", "test-token-123");
         let cache = CasCache::new(local_root, true).with_remote(Some(RemoteCasConfig {
-            base_url: format!("file://{}", remote_root.display()),
+            base_url: format!("http://127.0.0.1:{port}"),
             push: false,
             offline: false,
         }));
@@ -976,14 +1250,63 @@ mod tests {
         let mut bad = zentries.clone();
         bad[0].1 = b"tampered".to_vec();
         let bad_zip = encode_zip_entries_bytes(&bad).expect("zip");
-        fs::write(
-            remote_root.join("actions").join(format!("{bad_key}.zip")),
-            bad_zip,
-        )
-        .unwrap();
+        bodies.lock().unwrap().push(bad_zip);
         let dest2 = base.join("dest2");
         assert!(!cache.restore_dir(&bad_key, &dest2).expect("restore bad"));
+        let requests = server.join().expect("http stub thread");
+        std::env::remove_var("RBUILD_REMOTE_CACHE_TOKEN");
+        assert_eq!(requests.len(), 2);
+        for req in &requests {
+            let lower = req.to_ascii_lowercase();
+            assert!(
+                lower.contains("authorization: bearer test-token-123"),
+                "bearer token must reach the server as a header, got: {req}"
+            );
+            assert!(
+                req.starts_with("GET /actions/"),
+                "unexpected request: {req}"
+            );
+        }
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cas_key_components_are_safe_and_never_panic() {
+        // Valid SHA-256 hex keys keep their identity (and on-disk layout).
+        let hex = "a".repeat(64);
+        assert_eq!(cas_key_component(&hex), hex);
+        // Multi-byte first char must not panic on slicing.
+        assert_eq!(cas_key_component(&"é".repeat(40)).len(), 64);
+        assert_eq!(cas_key_component(""), sha256_bytes(b""));
+        // Traversal attempts are hashed into a plain component.
+        for bad in ["../../evil", "/abs/path", "..", "a/b", "a\\b", ".hidden"] {
+            let c = cas_key_component(bad);
+            assert!(
+                !c.contains('/') && !c.contains('\\') && !c.contains(".."),
+                "{bad} -> {c}"
+            );
+            assert_eq!(c.len(), 64);
+        }
+        // entry_dir for hostile keys stays under <root>/actions/<prefix>/.
+        let cache = CasCache::new(PathBuf::from("/tmp/rbuild-cas-key-test"), true);
+        for bad in ["../../evil", "éé", ""] {
+            let dir = cache.entry_dir(bad);
+            assert!(
+                dir.starts_with("/tmp/rbuild-cas-key-test/actions"),
+                "{dir:?}"
+            );
+            assert!(dir.components().all(|c| c.as_os_str() != ".."));
+        }
+        assert!(!remote_base_url_allowed("file:///tmp/x"));
+        assert!(!remote_base_url_allowed("ftp://example.com/x"));
+        assert!(remote_base_url_allowed("https://cache.example.com"));
+        assert!(remote_base_url_allowed("http://127.0.0.1:8080"));
+        assert_eq!(
+            curl_header_config("tok123").as_deref(),
+            Some("header = \"Authorization: Bearer tok123\"\n")
+        );
+        assert!(curl_header_config("bad\"token").is_none());
+        assert!(curl_header_config("bad\ntoken").is_none());
     }
 
     #[test]

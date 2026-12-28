@@ -136,8 +136,8 @@ fn dist_code(dist: u16) -> (usize, u16, u8) {
 fn find_match(
     data: &[u8],
     pos: usize,
-    head: &[i32],
-    prev: &[i32],
+    head: &[i64],
+    prev: &[i64],
     max_chain: usize,
     nice_len: usize,
 ) -> (usize, usize) {
@@ -148,7 +148,8 @@ fn find_match(
     let max_len = remaining.min(MAX_MATCH);
     let h = hash3(data, pos);
     let mut candidate = head[h];
-    let min_pos = pos as i32 - WINDOW_SIZE as i32;
+    // Positions are i64 (not i32) so inputs beyond 2 GiB cannot overflow the chain.
+    let min_pos = pos as i64 - WINDOW_SIZE as i64;
     let mut best_len = MIN_MATCH - 1;
     let mut best_dist = 0usize;
     let mut chain = max_chain;
@@ -184,11 +185,11 @@ fn find_match(
 }
 
 #[inline]
-fn insert_hash(data: &[u8], pos: usize, head: &mut [i32], prev: &mut [i32]) {
+fn insert_hash(data: &[u8], pos: usize, head: &mut [i64], prev: &mut [i64]) {
     if pos + MIN_MATCH <= data.len() {
         let h = hash3(data, pos);
         prev[pos & WINDOW_MASK] = head[h];
-        head[h] = pos as i32;
+        head[h] = pos as i64;
     }
 }
 
@@ -501,20 +502,27 @@ pub fn deflate_raw(data: &[u8], level: DeflateLevel) -> Vec<u8> {
         DeflateLevel::Best => (96, 128, true),
     };
 
-    let mut head = vec![-1i32; HASH_SIZE];
-    let mut prev = vec![-1i32; WINDOW_SIZE];
+    let mut head = vec![-1i64; HASH_SIZE];
+    let mut prev = vec![-1i64; WINDOW_SIZE];
     let mut tokens: Vec<Token> = Vec::with_capacity(MAX_BLOCK_TOKENS);
     let mut bw = BitWriter::with_capacity(data.len() / 2 + 64);
 
     let mut pos = 0usize;
     while pos < data.len() {
         let (mut mlen, mut mdist) = find_match(data, pos, &head, &prev, max_chain, nice_len);
+        // The lazy lookahead inserts `pos` into the hash chains so that
+        // find_match(pos + 1) can see it. Remember that so the match-emission
+        // loop below does not insert `pos` a second time — a double insert
+        // sets prev[pos & WINDOW_MASK] = pos (a self-loop) and corrupts the chain.
+        let mut pos_inserted = false;
         if use_lazy && mlen >= MIN_MATCH && mlen < nice_len && pos + 1 + MIN_MATCH <= data.len() {
             insert_hash(data, pos, &mut head, &mut prev);
+            pos_inserted = true;
             let (nlen, ndist) = find_match(data, pos + 1, &head, &prev, max_chain / 2, nice_len);
             if nlen > mlen + 1 {
                 tokens.push(Token::Lit(data[pos]));
                 pos += 1;
+                pos_inserted = false; // the new `pos` has not been inserted yet
                 mlen = nlen;
                 mdist = ndist;
             }
@@ -526,7 +534,7 @@ pub fn deflate_raw(data: &[u8], level: DeflateLevel) -> Vec<u8> {
                 dist: mdist as u16,
             });
             let end = (pos + mlen).min(data.len());
-            let mut p = pos;
+            let mut p = if pos_inserted { pos + 1 } else { pos };
             while p < end {
                 insert_hash(data, p, &mut head, &mut prev);
                 p += 1;

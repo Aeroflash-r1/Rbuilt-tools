@@ -41,12 +41,16 @@ impl JsonValue {
     }
 }
 
+/// Maximum nesting depth accepted by the JSON parser. Deeper inputs are rejected
+/// instead of recursing until the stack overflows (mirrors serde_json's default).
+const MAX_JSON_DEPTH: usize = 128;
+
 pub fn parse_json(input: &str) -> Result<JsonValue, String> {
     let mut p = Parser {
         bytes: input.as_bytes(),
         pos: 0,
     };
-    let val = p.parse_value()?;
+    let val = p.parse_value(0)?;
     p.skip_ws();
     if p.pos != p.bytes.len() {
         return Err(format!("JSON trailing bytes at offset {}", p.pos));
@@ -95,14 +99,14 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_value(&mut self) -> Result<JsonValue, String> {
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
         self.skip_ws();
         let b = self
             .peek()
             .ok_or_else(|| "Unexpected end of JSON value".to_string())?;
         match b {
-            b'{' => self.parse_object(),
-            b'[' => self.parse_array(),
+            b'{' => self.parse_object(depth),
+            b'[' => self.parse_array(depth),
             b'"' => Ok(JsonValue::Str(self.parse_string()?)),
             b't' => self.parse_literal(b"true", JsonValue::Bool(true)),
             b'f' => self.parse_literal(b"false", JsonValue::Bool(false)),
@@ -124,7 +128,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_object(&mut self) -> Result<JsonValue, String> {
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err(format!(
+                "JSON nesting exceeds maximum depth of {MAX_JSON_DEPTH}"
+            ));
+        }
         self.expect(b'{')?;
         let mut map = BTreeMap::new();
         self.skip_ws();
@@ -137,7 +146,7 @@ impl<'a> Parser<'a> {
             let key = self.parse_string()?;
             self.skip_ws();
             self.expect(b':')?;
-            let val = self.parse_value()?;
+            let val = self.parse_value(depth + 1)?;
             map.insert(key, val);
             self.skip_ws();
             match self.next()? {
@@ -155,7 +164,12 @@ impl<'a> Parser<'a> {
         Ok(JsonValue::Object(map))
     }
 
-    fn parse_array(&mut self) -> Result<JsonValue, String> {
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err(format!(
+                "JSON nesting exceeds maximum depth of {MAX_JSON_DEPTH}"
+            ));
+        }
         self.expect(b'[')?;
         let mut arr = Vec::new();
         self.skip_ws();
@@ -164,7 +178,7 @@ impl<'a> Parser<'a> {
             return Ok(JsonValue::Array(arr));
         }
         loop {
-            arr.push(self.parse_value()?);
+            arr.push(self.parse_value(depth + 1)?);
             self.skip_ws();
             match self.next()? {
                 b',' => continue,
@@ -184,11 +198,26 @@ impl<'a> Parser<'a> {
     fn parse_string(&mut self) -> Result<String, String> {
         self.expect(b'"')?;
         let mut out = String::new();
+        // Raw (unescaped) bytes are validated/copied in spans between escapes,
+        // so multi-byte UTF-8 costs O(length of span), not O(rest of input) per char.
+        let mut seg_start = self.pos;
         loop {
-            let b = self.next()?;
+            let b = self
+                .peek()
+                .ok_or_else(|| "Unterminated JSON string".to_string())?;
             match b {
-                b'"' => return Ok(out),
+                b'"' => {
+                    let seg = std::str::from_utf8(&self.bytes[seg_start..self.pos])
+                        .map_err(|_| "Invalid UTF-8 in JSON string".to_string())?;
+                    out.push_str(seg);
+                    self.pos += 1;
+                    return Ok(out);
+                }
                 b'\\' => {
+                    let seg = std::str::from_utf8(&self.bytes[seg_start..self.pos])
+                        .map_err(|_| "Invalid UTF-8 in JSON string".to_string())?;
+                    out.push_str(seg);
+                    self.pos += 1; // consume '\'
                     let esc = self.next()?;
                     match esc {
                         b'"' => out.push('"'),
@@ -222,19 +251,16 @@ impl<'a> Parser<'a> {
                         }
                         other => return Err(format!("Invalid JSON escape '\\{}'", other as char)),
                     }
+                    seg_start = self.pos;
                 }
-                c if c < 0x80 => out.push(c as char),
+                0x00..=0x1F => {
+                    return Err(format!(
+                        "Unescaped control character in JSON string at offset {}",
+                        self.pos
+                    ));
+                }
                 _ => {
-                    // Multi-byte UTF-8 sequence starting at self.pos - 1.
-                    let start = self.pos - 1;
-                    let s = std::str::from_utf8(&self.bytes[start..])
-                        .map_err(|_| "Invalid UTF-8 in JSON string".to_string())?;
-                    let ch = s
-                        .chars()
-                        .next()
-                        .ok_or_else(|| "Invalid UTF-8 char in JSON string".to_string())?;
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
+                    self.pos += 1;
                 }
             }
         }
@@ -252,16 +278,34 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_number(&mut self) -> Result<JsonValue, String> {
+        // Strict RFC 8259 grammar: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        while let Some(b'0'..=b'9') = self.peek() {
-            self.pos += 1;
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+            }
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "Invalid JSON number at offset {start}: digit expected"
+                ));
+            }
         }
         if self.peek() == Some(b'.') {
             self.pos += 1;
-            while let Some(b'0'..=b'9') = self.peek() {
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!(
+                    "Invalid JSON number at offset {start}: digit expected after '.'"
+                ));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
             }
         }
@@ -270,7 +314,12 @@ impl<'a> Parser<'a> {
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            while let Some(b'0'..=b'9') = self.peek() {
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!(
+                    "Invalid JSON number at offset {start}: digit expected in exponent"
+                ));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
             }
         }
@@ -279,6 +328,9 @@ impl<'a> Parser<'a> {
         let n = s
             .parse::<f64>()
             .map_err(|_| format!("Invalid JSON number '{s}'"))?;
+        if !n.is_finite() {
+            return Err(format!("JSON number out of range '{s}'"));
+        }
         Ok(JsonValue::Number(n))
     }
 }
@@ -301,5 +353,36 @@ mod tests {
     fn parses_unicode_escape() {
         let v = parse_json(r#""hello \u00b7 rust""#).expect("parse");
         assert_eq!(v.as_str(), Some("hello · rust"));
+    }
+
+    #[test]
+    fn rejects_excessively_deep_nesting_without_stack_overflow() {
+        let deep = format!("{}1{}", "[".repeat(512), "]".repeat(512));
+        assert!(parse_json(&deep).is_err());
+        let deep_obj = format!("{}1{}", "{\"a\":".repeat(512), "}".repeat(512));
+        assert!(parse_json(&deep_obj).is_err());
+        // Reasonable nesting still parses.
+        let ok = format!("{}1{}", "[".repeat(64), "]".repeat(64));
+        assert!(parse_json(&ok).is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_numbers_and_control_characters() {
+        for bad in ["01", "1.", "-", "1e", "1e+", "+1", ".5", ""] {
+            assert!(parse_json(bad).is_err(), "expected rejection of {bad:?}");
+        }
+        for good in ["0", "-0", "123", "-12.5", "1e10", "1.5E-3", "0.25"] {
+            assert!(parse_json(good).is_ok(), "expected acceptance of {good:?}");
+        }
+        assert!(parse_json("\"tab\there\"").is_err());
+        assert!(parse_json("\"newline\nhere\"").is_err());
+        assert!(parse_json("[01]").is_err());
+    }
+
+    #[test]
+    fn parses_long_multibyte_string() {
+        let inner = "héllo·wörld—emoji😀".repeat(2_000);
+        let v = parse_json(&format!("\"{inner}\"")).expect("parse");
+        assert_eq!(v.as_str(), Some(inner.as_str()));
     }
 }

@@ -447,7 +447,8 @@ pub fn jvm_gc_args() -> Vec<String> {
 /// Writes `contents` atomically via a unique temp sibling file + rename.
 #[allow(dead_code)]
 pub fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+    // Bare filename ("versions.toml") has parent Some(""); skip create_dir_all("").
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }

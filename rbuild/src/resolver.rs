@@ -1778,18 +1778,62 @@ fn parse_checksum_sidecar(body: &str, hex_len: usize) -> Option<String> {
     }
 }
 
+/// Hosts (per process) known not to publish a given checksum sidecar suffix,
+/// e.g. Maven Central answers 404 for `.sha256`. Remembering this avoids a
+/// wasted probe request for every subsequent artifact from the same host.
+fn missing_sidecar_hosts() -> &'static Mutex<HashSet<String>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn checksum_host(url: &str) -> &str {
+    let after_scheme = url.split("://").nth(1).unwrap_or(url);
+    after_scheme.split('/').next().unwrap_or(after_scheme)
+}
+
+/// Sidecar suffixes worth trying for `url` given hosts already known to
+/// lack them (entries are `"<host>|<suffix>"`).
+fn sidecar_suffixes_for(
+    url: &str,
+    missing: &HashSet<String>,
+) -> Vec<(&'static str, &'static str, usize)> {
+    let host = checksum_host(url);
+    [(".sha256", "sha256", 64usize), (".sha1", "sha1", 40usize)]
+        .into_iter()
+        .filter(|(suffix, _, _)| !missing.contains(&format!("{host}|{suffix}")))
+        .collect()
+}
+
 /// Fetches the expected checksum for `url` from the Maven `.sha256` (else
 /// `.sha1`) sidecar of the same repository. `None` when the repository does
 /// not publish one (or it cannot be fetched).
 fn fetch_expected_checksum(url: &str) -> Option<(&'static str, String)> {
-    for (suffix, algo, hex_len) in [(".sha256", "sha256", 64usize), (".sha1", "sha1", 40usize)] {
-        if let FetchTextOutcome::Found(body) = curl_get_text_resilient(&format!("{url}{suffix}")) {
-            if let Some(hex) = parse_checksum_sidecar(&body, hex_len) {
-                return Some((algo, hex));
+    let host = checksum_host(url).to_string();
+    let to_try = {
+        let missing = missing_sidecar_hosts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        sidecar_suffixes_for(url, &missing)
+    };
+    for (suffix, algo, hex_len) in to_try {
+        match curl_get_text_resilient(&format!("{url}{suffix}")) {
+            FetchTextOutcome::Found(body) => {
+                if let Some(hex) = parse_checksum_sidecar(&body, hex_len) {
+                    return Some((algo, hex));
+                }
             }
+            FetchTextOutcome::NotFound => mark_sidecar_missing(&host, suffix),
+            FetchTextOutcome::NetworkError(_) => {}
         }
     }
     None
+}
+
+fn mark_sidecar_missing(host: &str, suffix: &str) {
+    let mut missing = missing_sidecar_hosts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    missing.insert(format!("{host}|{suffix}"));
 }
 
 /// Verifies a freshly downloaded file against its repository checksum
@@ -2426,6 +2470,27 @@ mod tests {
         assert_eq!(parse_checksum_sidecar("abc", 40), None);
         assert_eq!(parse_checksum_sidecar("zzzz", 4), None);
         assert_eq!(parse_checksum_sidecar("", 64), None);
+    }
+
+    #[test]
+    fn skips_known_missing_sidecar_suffixes_per_host() {
+        let url = "https://repo.maven.apache.org/maven2/a/b/1.0/b-1.0.jar";
+        assert_eq!(checksum_host(url), "repo.maven.apache.org");
+        let mut missing = HashSet::new();
+        let all: Vec<&str> = sidecar_suffixes_for(url, &missing)
+            .into_iter()
+            .map(|(s, _, _)| s)
+            .collect();
+        assert_eq!(all, vec![".sha256", ".sha1"]);
+        missing.insert("repo.maven.apache.org|.sha256".to_string());
+        let after: Vec<&str> = sidecar_suffixes_for(url, &missing)
+            .into_iter()
+            .map(|(s, _, _)| s)
+            .collect();
+        assert_eq!(after, vec![".sha1"]);
+        // Other hosts are unaffected.
+        let other = "https://dl.google.com/dl/android/maven2/a/b/1.0/b-1.0.aar";
+        assert_eq!(sidecar_suffixes_for(other, &missing).len(), 2);
     }
 
     #[test]

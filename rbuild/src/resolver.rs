@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -480,11 +480,12 @@ fn prefetch_meta_wave(
     let next_idx = AtomicUsize::new(0);
     let workers = to_fetch.len().min(cpu_worker_count(META_WORKERS));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let abort = AtomicBool::new(false);
 
     thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
-                if first_err.lock().map(|g| g.is_some()).unwrap_or(false) {
+                if abort.load(Ordering::Relaxed) {
                     break;
                 }
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -507,6 +508,7 @@ fn prefetch_meta_wave(
                             *g = Some(err);
                         }
                     }
+                    abort.store(true, Ordering::Relaxed);
                     break;
                 }
             });
@@ -696,11 +698,12 @@ fn download_jobs_parallel(
     let sink = progress.or(standalone_sink.as_ref());
 
     update_progress(sink, format!("downloads 0/{total}"));
+    let abort = AtomicBool::new(false);
 
     thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
-                if first_err.lock().map(|g| g.is_some()).unwrap_or(false) {
+                if abort.load(Ordering::Relaxed) {
                     break;
                 }
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -719,6 +722,7 @@ fn download_jobs_parallel(
                                 *g = Some(err);
                             }
                         }
+                        abort.store(true, Ordering::Relaxed);
                         break;
                     }
                 }
@@ -2132,10 +2136,11 @@ fn sha256_files_parallel(paths: &[&Path]) -> Result<Vec<String>, String> {
     let next_idx = AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<String>>> = (0..paths.len()).map(|_| Mutex::new(None)).collect();
     let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let abort = AtomicBool::new(false);
     thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
-                if first_err.lock().map(|g| g.is_some()).unwrap_or(false) {
+                if abort.load(Ordering::Relaxed) {
                     break;
                 }
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -2154,6 +2159,7 @@ fn sha256_files_parallel(paths: &[&Path]) -> Result<Vec<String>, String> {
                                 *g = Some(err);
                             }
                         }
+                        abort.store(true, Ordering::Relaxed);
                         break;
                     }
                 }

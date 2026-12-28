@@ -171,6 +171,43 @@ fn hash_dir_files(hasher: &mut Sha256, prefix: &str, dir: &Path, ext: &str) -> R
     Ok(())
 }
 
+/// Same as `hash_dir_files`, and also records each file's plain content SHA-256
+/// (keyed by absolutized path) while the bytes are already in memory, so the
+/// incremental compiler does not need to re-read and re-hash every `.kt` file.
+fn hash_dir_files_with_ic_hashes(
+    hasher: &mut Sha256,
+    prefix: &str,
+    dir: &Path,
+    ext: &str,
+    ic_hashes: &mut HashMap<String, String>,
+) -> Result<(), String> {
+    let mut files = Vec::new();
+    collect_files(dir, ext, &mut files)?;
+    for f in files {
+        let rel = f
+            .strip_prefix(dir)
+            .unwrap_or(&f)
+            .to_string_lossy()
+            .into_owned();
+        hash_kt_file_for_cas_and_ic(hasher, &format!("{prefix}/{rel}"), &f, ic_hashes)?;
+    }
+    Ok(())
+}
+
+fn hash_kt_file_for_cas_and_ic(
+    hasher: &mut Sha256,
+    label: &str,
+    path: &Path,
+    ic_hashes: &mut HashMap<String, String>,
+) -> Result<(), String> {
+    let content_sha = crate::cas::hash_file_into_with_content_sha256(hasher, label, path)?;
+    ic_hashes.insert(
+        crate::config::absolutize_path(path).display().to_string(),
+        content_sha,
+    );
+    Ok(())
+}
+
 fn collect_kt_sources(module: &ModuleConfig, out: &mut Vec<PathBuf>) -> Result<(), String> {
     collect_files(&module.kotlin_dir, "kt", out)?;
     if module.java_dir != module.kotlin_dir {
@@ -179,10 +216,14 @@ fn collect_kt_sources(module: &ModuleConfig, out: &mut Vec<PathBuf>) -> Result<(
     Ok(())
 }
 
-fn hash_kt_sources(hasher: &mut Sha256, module: &ModuleConfig) -> Result<(), String> {
-    hash_dir_files(hasher, "kt", &module.kotlin_dir, "kt")?;
+fn hash_kt_sources(
+    hasher: &mut Sha256,
+    module: &ModuleConfig,
+    ic_hashes: &mut HashMap<String, String>,
+) -> Result<(), String> {
+    hash_dir_files_with_ic_hashes(hasher, "kt", &module.kotlin_dir, "kt", ic_hashes)?;
     if module.java_dir != module.kotlin_dir {
-        hash_dir_files(hasher, "java-kt", &module.java_dir, "kt")?;
+        hash_dir_files_with_ic_hashes(hasher, "java-kt", &module.java_dir, "kt", ic_hashes)?;
     }
     Ok(())
 }
@@ -689,6 +730,7 @@ fn run_kotlinc_maybe_ic(
     allow_ic: bool,
     out_dir: Option<&Path>,
     warnings: &mut Vec<String>,
+    ic_source_hashes: Option<&HashMap<String, String>>,
 ) -> Result<KotlincRunInfo, String> {
     if allow_ic && use_daemon && cas.is_enabled() && toolchain.kotlin_compiler_jar.is_some() {
         match compile_incremental_with_daemon(IncrementalKotlinRequest {
@@ -702,6 +744,7 @@ fn run_kotlinc_maybe_ic(
             flags_hash,
             toolchain,
             cache_root: cas.root(),
+            precomputed_hashes: ic_source_hashes,
         }) {
             Ok(IcCompileOutcome::Compiled {
                 incremental,
@@ -1704,8 +1747,9 @@ fn build_workspace_target_inner(
             h.update(b"\0");
         }
         h.update(ksp_cache_tag(module).as_bytes());
-        hash_file_into(&mut h, "BuildConfig.kt", &bc_file)?;
-        hash_kt_sources(&mut h, module)?;
+        let mut ic_source_hashes: HashMap<String, String> = HashMap::new();
+        hash_kt_file_for_cas_and_ic(&mut h, "BuildConfig.kt", &bc_file, &mut ic_source_hashes)?;
+        hash_kt_sources(&mut h, module, &mut ic_source_hashes)?;
         hash_dir_files(&mut h, "java", &module.java_dir, "java")?;
         for dep in &module.deps {
             if let Some(dh) = lib_abi_hashes.get(dep) {
@@ -1882,6 +1926,7 @@ fn build_workspace_target_inner(
                 true,
                 Some(out_dir),
                 &mut warnings,
+                Some(&ic_source_hashes),
             )?;
             used_daemon = kt_info.used_daemon;
             used_ic = kt_info.used_ic;
@@ -2424,8 +2469,9 @@ fn build_workspace_target_inner(
             h.update(b"\0");
         }
         h.update(ksp_cache_tag(target_module).as_bytes());
-        hash_file_into(&mut h, "BuildConfig.kt", &bc_file)?;
-        hash_kt_sources(&mut h, target_module)?;
+        let mut ic_source_hashes: HashMap<String, String> = HashMap::new();
+        hash_kt_file_for_cas_and_ic(&mut h, "BuildConfig.kt", &bc_file, &mut ic_source_hashes)?;
+        hash_kt_sources(&mut h, target_module, &mut ic_source_hashes)?;
         hash_dir_files(&mut h, "java", &target_module.java_dir, "java")?;
         if let Some(ref vb) = vb_gen_dir {
             hash_dir_files(&mut h, "vb", vb, "java")?;
@@ -2630,6 +2676,7 @@ fn build_workspace_target_inner(
                 !want_reports,
                 Some(out_dir),
                 &mut warnings,
+                Some(&ic_source_hashes),
             )?;
             used_daemon = kt_info.used_daemon;
             used_ic = kt_info.used_ic;
@@ -4193,6 +4240,32 @@ mod tests {
         assert!(!out_dir.exists());
         assert_eq!(debug_keystore_path(&base), ks);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cas_and_ic_hash_helper_records_absolutized_content_hash() {
+        let dir =
+            std::env::temp_dir().join(format!("rbuild_hash_kt_helper_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("Sample.kt");
+        let content = b"fun main() = println(\"hi\")";
+        fs::write(&src, content).unwrap();
+        let mut hasher = Sha256::new();
+        let mut ic_hashes: HashMap<String, String> = HashMap::new();
+        hash_kt_file_for_cas_and_ic(&mut hasher, "kt/Sample.kt", &src, &mut ic_hashes)
+            .expect("hash");
+        let key = crate::config::absolutize_path(&src).display().to_string();
+        assert_eq!(ic_hashes.len(), 1);
+        assert_eq!(
+            ic_hashes.get(&key).map(String::as_str),
+            Some(sha256_bytes(content).as_str())
+        );
+        // The framed CAS hash is identical to the plain helper.
+        let mut expected = Sha256::new();
+        hash_file_into(&mut expected, "kt/Sample.kt", &src).unwrap();
+        assert_eq!(hasher.finish_hex(), expected.finish_hex());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

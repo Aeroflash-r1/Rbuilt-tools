@@ -266,6 +266,17 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 }
 
 pub fn hash_file_into(hasher: &mut Sha256, label: &str, path: &Path) -> Result<(), String> {
+    hash_file_into_with_content_sha256(hasher, label, path).map(|_| ())
+}
+
+/// Streams `path` into `hasher` exactly like `hash_file_into` (label, `\0`, length,
+/// content, `\0`), while also returning the plain SHA-256 of the file content
+/// (no framing) so callers can reuse the same read for another cache key.
+pub fn hash_file_into_with_content_sha256(
+    hasher: &mut Sha256,
+    label: &str,
+    path: &Path,
+) -> Result<String, String> {
     let mut file = fs::File::open(path)
         .map_err(|e| format!("cache hash failed reading {}: {e}", path.display()))?;
     let len = file
@@ -275,6 +286,7 @@ pub fn hash_file_into(hasher: &mut Sha256, label: &str, path: &Path) -> Result<(
     hasher.update(label.as_bytes());
     hasher.update(&[0u8]);
     hasher.update(&len.to_le_bytes());
+    let mut content = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = file
@@ -283,10 +295,11 @@ pub fn hash_file_into(hasher: &mut Sha256, label: &str, path: &Path) -> Result<(
         if n == 0 {
             break;
         }
+        content.update(&buf[..n]);
         hasher.update(&buf[..n]);
     }
     hasher.update(&[0u8]);
-    Ok(())
+    Ok(content.finish_hex())
 }
 
 /// Optional HTTP Level-2 Remote CAS backend (`GET/PUT <url>/actions/<key>.zip`).
@@ -1109,6 +1122,26 @@ mod tests {
         h2.update(&data);
         h2.update(&[0u8]);
         assert_eq!(h1.finish_hex(), h2.finish_hex());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hash_file_into_with_content_sha256_matches_separate_hashes() {
+        let base =
+            std::env::temp_dir().join(format!("rbuild_test_cas_dual_hash_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join("Source.kt");
+        let data: Vec<u8> = (0u8..=255).cycle().take(200_000).collect();
+        fs::write(&file, &data).unwrap();
+
+        let mut framed = Sha256::new();
+        let content_sha =
+            hash_file_into_with_content_sha256(&mut framed, "kt/Source.kt", &file).unwrap();
+        let mut expected_framed = Sha256::new();
+        hash_file_into(&mut expected_framed, "kt/Source.kt", &file).unwrap();
+        assert_eq!(framed.finish_hex(), expected_framed.finish_hex());
+        assert_eq!(content_sha, sha256_bytes(&data));
         let _ = fs::remove_dir_all(&base);
     }
 

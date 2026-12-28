@@ -217,14 +217,16 @@ public class RbuildD8Daemon {
                             out.flush();
                             running.set(false);
                         } else if ("BATCH".equals(cmd)) {
+                            // Read and parse the whole request before taking REQUEST_LOCK so
+                            // socket I/O never blocks other daemon requests.
+                            int minApi = Integer.parseInt(br.readLine().trim());
+                            CompilationMode mode = "debug".equals(br.readLine().trim())
+                                ? CompilationMode.DEBUG : CompilationMode.RELEASE;
+                            Path jobsFile = Paths.get(br.readLine().trim());
+                            String androidJarLine = br.readLine();
+                            Path androidJar = (androidJarLine == null || androidJarLine.trim().isEmpty())
+                                ? null : Paths.get(androidJarLine.trim());
                             synchronized (REQUEST_LOCK) {
-                                int minApi = Integer.parseInt(br.readLine().trim());
-                                CompilationMode mode = "debug".equals(br.readLine().trim())
-                                    ? CompilationMode.DEBUG : CompilationMode.RELEASE;
-                                Path jobsFile = Paths.get(br.readLine().trim());
-                                String androidJarLine = br.readLine();
-                                Path androidJar = (androidJarLine == null || androidJarLine.trim().isEmpty())
-                                    ? null : Paths.get(androidJarLine.trim());
                                 String err = runBatch(pool, jobsFile, minApi, mode, androidJar, out);
                                 sendResp(out, err == null ? 0 : 1, err == null ? "" : err);
                             }
@@ -664,6 +666,9 @@ pub fn ensure_d8_daemon_running(
         .map_err(|e| format!("failed to spawn D8/Sign daemon: {e}"))?;
 
     let deadline = Instant::now() + Duration::from_secs(15);
+    // Poll fast at first (the state file is usually written within a few ms),
+    // backing off up to 80 ms to avoid busy-waking.
+    let mut poll_ms = 20u64;
     while Instant::now() < deadline {
         if let Some(st) = d8_daemon_status(cache_root) {
             if st.token == token {
@@ -675,7 +680,8 @@ pub fn ensure_d8_daemon_running(
                 return Ok(st);
             }
         }
-        thread::sleep(Duration::from_millis(80));
+        thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms * 2).min(80);
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -805,12 +811,13 @@ pub fn run_d8_batch(
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let workers = jobs.len().min(cpu_worker_count(4));
     let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let abort = std::sync::atomic::AtomicBool::new(false);
     let total_jars: usize = jobs.iter().map(|j| j.jar_paths.len()).sum();
     let done_jars = std::sync::atomic::AtomicUsize::new(0);
     thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| loop {
-                if first_err.lock().map(|g| g.is_some()).unwrap_or(false) {
+                if abort.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
                 let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -837,6 +844,7 @@ pub fn run_d8_batch(
                             *g = Some(err);
                         }
                     }
+                    abort.store(true, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
                 let done = done_jars

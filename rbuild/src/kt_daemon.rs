@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -40,6 +40,20 @@ import org.jetbrains.kotlin.cli.jvm.K2JVMCompiler;
 
 public class RbuildKtDaemon {
     private static final Object COMPILE_LOCK = new Object();
+    // Resolved once per daemon JVM instead of on every IC_COMPILE request.
+    private static final Method IC_COMPILE_METHOD = resolveIcCompileMethod();
+
+    private static Method resolveIcCompileMethod() {
+        try {
+            Class<?> runnerClass = Class.forName("RbuildKtIncrementalRunner");
+            return runnerClass.getMethod("compile",
+                File.class, File.class, File.class, File.class,
+                boolean.class, List.class, List.class, List.class, String[].class,
+                PrintStream.class);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
 
     public static void main(String[] args) throws Exception {
         if (args.length < 4) {
@@ -168,11 +182,10 @@ public class RbuildKtDaemon {
                             synchronized (COMPILE_LOCK) {
                                 try {
                                     PrintStream ps = new PrintStream(buf, true, StandardCharsets.UTF_8);
-                                    Class<?> runnerClass = Class.forName("RbuildKtIncrementalRunner");
-                                    Method m = runnerClass.getMethod("compile",
-                                        File.class, File.class, File.class, File.class,
-                                        boolean.class, List.class, List.class, List.class, String[].class,
-                                        PrintStream.class);
+                                    Method m = IC_COMPILE_METHOD;
+                                    if (m == null) {
+                                        throw new ClassNotFoundException("RbuildKtIncrementalRunner");
+                                    }
                                     exitCode = (Integer) m.invoke(null,
                                         icDir, outDir, shrunkDir, projDir,
                                         isIncremental, modFiles, remFiles, srcs, cflags, ps);
@@ -937,6 +950,9 @@ pub fn ensure_daemon_running(
         .map_err(|e| format!("failed to spawn Kotlin daemon: {e}"))?;
 
     let deadline = Instant::now() + Duration::from_secs(30);
+    // Poll fast at first (daemon usually becomes ready within a few ms of
+    // writing the state file), backing off up to 80 ms to avoid busy-waking.
+    let mut poll_ms = 20u64;
     while Instant::now() < deadline {
         if let Some(st) = daemon_status(cache_root) {
             if st.token == token {
@@ -948,7 +964,8 @@ pub fn ensure_daemon_running(
                 return Ok(st);
             }
         }
-        thread::sleep(Duration::from_millis(80));
+        thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms * 2).min(80);
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -1484,6 +1501,20 @@ fn send_ic_compile(call: DaemonIcCall<'_>) -> Result<DaemonIcResult, String> {
     Ok(DaemonIcResult::Compiled(meta))
 }
 
+/// Plain SHA-256 of a Kotlin source file, reusing a hash computed by the
+/// pipeline's CAS-key pass when available, otherwise reading the file.
+fn source_content_sha256(
+    src: &Path,
+    precomputed: Option<&HashMap<String, String>>,
+) -> Result<String, String> {
+    let key = src.display().to_string();
+    if let Some(hex) = precomputed.and_then(|map| map.get(&key)) {
+        return Ok(hex.clone());
+    }
+    let data = fs::read(src).map_err(|e| format!("failed to hash {}: {e}", src.display()))?;
+    Ok(sha256_bytes(&data))
+}
+
 fn dir_has_class_files(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
@@ -1501,19 +1532,33 @@ fn dir_has_class_files(dir: &Path) -> bool {
     false
 }
 
-fn sync_dir_additive(src: &Path, dst: &Path) -> Result<(), String> {
+/// Mirrors `src` into `dst`: every file in `src` is hard-linked (or copied) into
+/// `dst`, and files/directories in `dst` that no longer exist in `src` are removed.
+/// This replaces a separate "clear dst, then copy everything" pass: on the common
+/// fresh work dir it only populates the directory, and on a reused dir it still
+/// guarantees no stale `.class` files survive.
+fn sync_dir_mirror(src: &Path, dst: &Path) -> Result<(), String> {
     if !src.is_dir() {
         return Ok(());
     }
     fs::create_dir_all(dst).map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
+    let mut keep: HashSet<std::ffi::OsString> = HashSet::new();
     for entry in fs::read_dir(src).map_err(|e| format!("failed to read {}: {e}", src.display()))? {
         let entry = entry.map_err(|e| format!("failed to read entry: {e}"))?;
+        let name = entry.file_name();
+        keep.insert(name.clone());
         let sp = entry.path();
-        let dp = dst.join(entry.file_name());
+        let dp = dst.join(&name);
         if sp.is_dir() {
-            sync_dir_additive(&sp, &dp)?;
+            if dp.exists() && !dp.is_dir() {
+                let _ = fs::remove_file(&dp);
+            }
+            sync_dir_mirror(&sp, &dp)?;
         } else {
-            if dp.exists() {
+            if dp.is_dir() {
+                fs::remove_dir_all(&dp)
+                    .map_err(|e| format!("failed to remove {}: {e}", dp.display()))?;
+            } else if dp.exists() {
                 let _ = fs::remove_file(&dp);
             }
             if fs::hard_link(&sp, &dp).is_err() {
@@ -1521,6 +1566,18 @@ fn sync_dir_additive(src: &Path, dst: &Path) -> Result<(), String> {
                     format!("failed to copy {} -> {}: {e}", sp.display(), dp.display())
                 })?;
             }
+        }
+    }
+    for entry in fs::read_dir(dst).map_err(|e| format!("failed to read {}: {e}", dst.display()))? {
+        let entry = entry.map_err(|e| format!("failed to read entry: {e}"))?;
+        if keep.contains(&entry.file_name()) {
+            continue;
+        }
+        let p = entry.path();
+        if p.is_dir() {
+            fs::remove_dir_all(&p).map_err(|e| format!("failed to remove {}: {e}", p.display()))?;
+        } else {
+            fs::remove_file(&p).map_err(|e| format!("failed to remove {}: {e}", p.display()))?;
         }
     }
     Ok(())
@@ -1554,6 +1611,10 @@ pub struct IncrementalKotlinRequest<'a> {
     pub flags_hash: &'a str,
     pub toolchain: &'a Toolchain,
     pub cache_root: &'a Path,
+    /// Optional plain SHA-256 per source file keyed by the absolutized path
+    /// (computed while the pipeline hashes the same files for its CAS key),
+    /// so IC does not re-read every `.kt` file on each build.
+    pub precomputed_hashes: Option<&'a HashMap<String, String>>,
 }
 
 pub enum IcCompileOutcome {
@@ -1612,18 +1673,12 @@ pub fn compile_incremental_with_daemon(
     let abs_sources: Vec<PathBuf> = req.kt_sources.iter().map(|p| absolutize_path(p)).collect();
     let abs_flags = absolutize_kotlinc_flags(req.flags, false);
 
-    let t_daemon = Instant::now();
-    let state = match ensure_daemon_running(req.toolchain, &abs_cache_root) {
-        Ok(s) => s,
-        Err(e) => return Ok(IcCompileOutcome::FallbackUnavailable(e)),
-    };
-    let daemon_ready_ms = t_daemon.elapsed().as_millis() as u64;
-
     let t_hash = Instant::now();
     let mut current_hashes = BTreeMap::new();
     for src in &abs_sources {
-        let data = fs::read(src).map_err(|e| format!("failed to hash {}: {e}", src.display()))?;
-        current_hashes.insert(src.display().to_string(), sha256_bytes(&data));
+        let key = src.display().to_string();
+        let hex = source_content_sha256(src, req.precomputed_hashes)?;
+        current_hashes.insert(key, hex);
     }
 
     let ic_root = abs_cache_root.join("ic").join(req.target_id);
@@ -1655,22 +1710,32 @@ pub fn compile_incremental_with_daemon(
     );
     let hash_diff_ms = t_hash.elapsed().as_millis() as u64;
 
+    // No-op hit: sources, classpath, and flags are unchanged and the IC output
+    // exists. Populate the output dir from the IC classes and return without
+    // starting, waking, or even pinging the Kotlin daemon.
     if diff.incremental_possible && diff.modified.is_empty() && diff.removed.is_empty() {
         let t_sync = Instant::now();
-        clear_dir_contents(&abs_out_classes_dir)?;
-        sync_dir_additive(&ic_classes, &abs_out_classes_dir)?;
+        sync_dir_mirror(&ic_classes, &abs_out_classes_dir)?;
         let sync_ms = t_sync.elapsed().as_millis() as u64;
         return Ok(IcCompileOutcome::Compiled {
             incremental: true,
             compiled_files: Vec::new(),
             fallback_reason: None,
             timings_ms: vec![
-                ("daemon_ready".to_string(), daemon_ready_ms),
+                ("daemon_ready".to_string(), 0),
                 ("hash_diff".to_string(), hash_diff_ms),
                 ("sync_classes".to_string(), sync_ms),
             ],
         });
     }
+
+    // Actual compilation is needed: now (and only now) make sure the daemon is up.
+    let t_daemon = Instant::now();
+    let state = match ensure_daemon_running(req.toolchain, &abs_cache_root) {
+        Ok(s) => s,
+        Err(e) => return Ok(IcCompileOutcome::FallbackUnavailable(e)),
+    };
+    let daemon_ready_ms = t_daemon.elapsed().as_millis() as u64;
 
     let mut full_flags = abs_flags.clone();
     full_flags.push("-d".to_string());
@@ -1766,8 +1831,7 @@ pub fn compile_incremental_with_daemon(
             };
             fs::write(&manifest_path, manifest.serialize())
                 .map_err(|e| format!("failed to write {}: {e}", manifest_path.display()))?;
-            clear_dir_contents(&abs_out_classes_dir)?;
-            sync_dir_additive(&ic_classes, &abs_out_classes_dir)?;
+            sync_dir_mirror(&ic_classes, &abs_out_classes_dir)?;
             let sync_ms = t_sync.elapsed().as_millis() as u64;
             let mut timings_ms = vec![
                 ("daemon_ready".to_string(), daemon_ready_ms),
@@ -1855,6 +1919,68 @@ pub fn compile_incremental_with_daemon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn precomputed_hash_is_used_when_key_matches_and_read_fallback_otherwise() {
+        let missing = Path::new("/definitely/not/a/real/Source.kt");
+        let key = missing.display().to_string();
+        let mut precomputed = HashMap::new();
+        precomputed.insert(key.clone(), "abc123".to_string());
+        assert_eq!(
+            source_content_sha256(missing, Some(&precomputed)).unwrap(),
+            "abc123"
+        );
+        // Missing key falls back to reading the file (which fails for a missing path).
+        assert!(source_content_sha256(missing, None).is_err());
+        let other: HashMap<String, String> = HashMap::new();
+        assert!(source_content_sha256(missing, Some(&other)).is_err());
+
+        // For an existing file, precomputed hash takes priority; fallback equals sha256 of content.
+        let dir = std::env::temp_dir().join(format!("rbuild_ic_hash_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("A.kt");
+        fs::write(&src, b"fun main() {}").unwrap();
+        assert_eq!(
+            source_content_sha256(&src, None).unwrap(),
+            sha256_bytes(b"fun main() {}")
+        );
+        let existing_key = src.display().to_string();
+        let mut override_map = HashMap::new();
+        override_map.insert(existing_key, "override".to_string());
+        assert_eq!(
+            source_content_sha256(&src, Some(&override_map)).unwrap(),
+            "override"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_dir_mirror_replaces_changed_and_removes_stale() {
+        let dir =
+            std::env::temp_dir().join(format!("rbuild_ic_mirror_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        fs::create_dir_all(src.join("pkg")).unwrap();
+        fs::create_dir_all(dst.join("pkg")).unwrap();
+        fs::create_dir_all(dst.join("stale_dir")).unwrap();
+        fs::write(src.join("pkg/Keep.class"), b"new-content").unwrap();
+        fs::write(src.join("pkg/Fresh.class"), b"fresh").unwrap();
+        fs::write(dst.join("pkg/Keep.class"), b"old-content").unwrap();
+        fs::write(dst.join("pkg/Stale.class"), b"stale").unwrap();
+        fs::write(dst.join("stale_dir/Old.class"), b"old").unwrap();
+
+        sync_dir_mirror(&src, &dst).expect("mirror");
+        assert_eq!(
+            fs::read(dst.join("pkg/Keep.class")).unwrap(),
+            b"new-content"
+        );
+        assert_eq!(fs::read(dst.join("pkg/Fresh.class")).unwrap(), b"fresh");
+        assert!(!dst.join("pkg/Stale.class").exists());
+        assert!(!dst.join("stale_dir").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn manifest_roundtrip_and_diff() {
@@ -2156,6 +2282,7 @@ fun main() {
                 flags_hash: "fl-v1",
                 toolchain: &tc,
                 cache_root: &cache_root,
+                precomputed_hashes: None,
             })
         };
 
@@ -2360,6 +2487,70 @@ fun main() {
         );
         assert_eq!(
             run_java_main(&out_classes, &tc.kotlin_stdlib, &tc.java),
+            "g:1:x|hello2|H|R2"
+        );
+
+        // 5. No-op IC hit must not start or ping the Kotlin daemon, must use
+        // precomputed source hashes, and must still populate a fresh output dir.
+        let _ = stop_daemon(&cache_root);
+        assert!(
+            daemon_status(&cache_root).is_none(),
+            "daemon must be stopped before no-op check"
+        );
+        let mut precomputed = HashMap::new();
+        for src in &remaining3 {
+            let abs = absolutize_path(src);
+            let data = fs::read(&abs).unwrap();
+            precomputed.insert(abs.display().to_string(), sha256_bytes(&data));
+        }
+        let noop_out = proj.join("classes-noop");
+        let noop = compile_incremental_with_daemon(IncrementalKotlinRequest {
+            label: "ic-test",
+            target_id: "ic-correctness-test",
+            project_dir: &proj,
+            out_classes_dir: &noop_out,
+            kt_sources: &remaining3,
+            flags: &flags,
+            cp_hash: "cp-v1",
+            flags_hash: "fl-v1",
+            toolchain: &tc,
+            cache_root: &cache_root,
+            precomputed_hashes: Some(&precomputed),
+        })
+        .expect("no-op IC build");
+        match noop {
+            IcCompileOutcome::Compiled {
+                incremental,
+                compiled_files,
+                timings_ms,
+                ..
+            } => {
+                assert!(incremental, "no-op must stay incremental");
+                assert!(
+                    compiled_files.is_empty(),
+                    "no-op must compile nothing: {compiled_files:?}"
+                );
+                assert_eq!(
+                    timings_ms
+                        .iter()
+                        .find(|(k, _)| k == "daemon_ready")
+                        .map(|(_, v)| *v),
+                    Some(0),
+                    "no-op must not wait for a daemon"
+                );
+            }
+            _ => panic!("expected no-op Compiled outcome"),
+        }
+        assert!(
+            daemon_status(&cache_root).is_none(),
+            "no-op IC hit must not start the Kotlin daemon"
+        );
+        assert!(
+            dir_has_class_files(&noop_out),
+            "no-op must still populate the fresh output classes dir"
+        );
+        assert_eq!(
+            run_java_main(&noop_out, &tc.kotlin_stdlib, &tc.java),
             "g:1:x|hello2|H|R2"
         );
 

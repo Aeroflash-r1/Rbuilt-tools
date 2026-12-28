@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::cas::{sha256_bytes, sha256_file, shared_cache_dir};
 use crate::json::{parse_json, JsonValue};
 use crate::ui::{fmt_duration, StatusLine};
-use crate::versions::{cpu_worker_count, ecosystem_versions};
+use crate::versions::{cpu_worker_count, ecosystem_versions, write_file_atomic};
 
 #[allow(dead_code)]
 pub const DEFAULT_REPOS: &[&str] = crate::versions::DEFAULT_REPOS;
@@ -50,6 +51,59 @@ enum FetchTextOutcome {
     Found(String),
     NotFound,
     NetworkError(String),
+}
+
+/// A single Maven path segment (group label / artifact / version) must be a
+/// plain, non-traversing name. Remote POM/module/lockfile data is untrusted:
+/// a segment like `../../evil` or `/abs` must never reach a filesystem join.
+fn is_safe_maven_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.contains("..")
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '~'))
+}
+
+/// Validates a Maven coordinate before it is used in any cache path or URL.
+/// An empty `version` is tolerated (filled in later from BOM/constraints).
+fn validate_maven_coord(group: &str, artifact: &str, version: &str) -> Result<(), String> {
+    if group.is_empty() || group.split('.').any(|label| !is_safe_maven_segment(label)) {
+        return Err(format!("unsafe or invalid Maven group '{group}'"));
+    }
+    if !is_safe_maven_segment(artifact) {
+        return Err(format!("unsafe or invalid Maven artifact '{artifact}'"));
+    }
+    if !version.is_empty() && !is_safe_maven_segment(version) {
+        return Err(format!("unsafe or invalid Maven version '{version}'"));
+    }
+    Ok(())
+}
+
+fn coordinate_is_safe(group: &str, artifact: &str, version: &str) -> bool {
+    validate_maven_coord(group, artifact, version).is_ok()
+}
+
+/// Joins a Maven-relative path onto a cache root, rejecting absolute paths
+/// and any `..`/`.`/root components so the result always stays under `base`.
+fn m2_join(base: &Path, rel: &str) -> Result<PathBuf, String> {
+    let rel_path = Path::new(rel);
+    // Path::components() normalizes away `.` segments, so check the raw
+    // segments too, and reject backslashes outright.
+    if rel.contains('\\')
+        || rel
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || rel_path.is_absolute()
+        || !rel_path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(format!("unsafe Maven cache path '{rel}'"));
+    }
+    Ok(base.join(rel_path))
 }
 
 fn update_progress(sink: Option<&Arc<Mutex<String>>>, msg: String) {
@@ -135,24 +189,26 @@ pub fn resolve_dependencies_with_excludes(
         repos.to_vec()
     };
 
-    // Fast path: reuse rbuild.lock if root specs, repos, and excludes match!
-    let mut key_src = format!("{}\n{}", effective_repos.join(","), roots.join("\n"));
-    if !excludes.is_empty() {
-        key_src.push_str("\n--exclude--\n");
-        key_src.push_str(&excludes.join("\n"));
-    }
+    // Fast path: reuse rbuild.lock only if root specs, repos, excludes, and
+    // the bundled Kotlin version all match. The Debug form of each list is
+    // unambiguous (quoted/escaped), so no concatenation collisions are possible.
+    let key_src = format!(
+        "rbuild-lock-key-v2\nbundled_kotlin={bundled_kotlin_version:?}\nrepos={effective_repos:?}\nroots={roots:?}\nexcludes={excludes:?}"
+    );
     let roots_key = sha256_bytes(key_src.as_bytes());
-    if lockfile_path.is_file() {
-        if let Ok(locked) = try_load_lockfile(
+    if lockfile_path.is_file() && lockfile_roots_key_matches(lockfile_path, &roots_key) {
+        // The lockfile claims to match these roots, so any failure here
+        // (SHA-256 mismatch, malformed/unsafe entry, offline miss) is a
+        // hard error: silently falling back to the network and overwriting
+        // the lockfile would hide tampering/corruption.
+        return try_load_lockfile(
             lockfile_path,
             &roots_key,
             &m2_cache,
             Some(&legacy_m2),
             offline,
             progress,
-        ) {
-            return Ok(locked);
-        }
+        );
     }
 
     // Wave-parallel BFS transitive resolution with highest-version conflict resolution.
@@ -168,6 +224,8 @@ pub fn resolve_dependencies_with_excludes(
                 "Invalid dependency coordinate '{coord}' (expected group:artifact:version)"
             ));
         }
+        validate_maven_coord(parts[0], parts[1], parts[2])
+            .map_err(|e| format!("Invalid dependency coordinate '{coord}': {e}"))?;
         queue.push_back(DepSpec {
             group: parts[0].to_string(),
             artifact: parts[1].to_string(),
@@ -338,7 +396,7 @@ pub fn resolve_dependencies_with_excludes(
             version,
             meta.ext
         );
-        let local_path = m2_cache.join(&rel_file);
+        let local_path = m2_join(&m2_cache, &rel_file)?;
         if !local_path.is_file() {
             let _ = try_seed_from_legacy_m2(&legacy_m2, &m2_cache, &rel_file);
         }
@@ -391,6 +449,9 @@ fn prefetch_meta_wave(
     let to_fetch: Vec<&DepSpec> = wave
         .iter()
         .filter(|dep| {
+            if !coordinate_is_safe(&dep.group, &dep.artifact, &dep.version) {
+                return false;
+            }
             let g_path = dep.group.replace('.', "/");
             let mod_p = m2_cache.join(format!(
                 "{g_path}/{}/{}/{}-{}.module",
@@ -472,11 +533,12 @@ fn prefetch_one_meta(
     if depth > 4 {
         return Ok(());
     }
+    validate_maven_coord(group, artifact, version)?;
     let g_path = group.replace('.', "/");
     let module_rel = format!("{g_path}/{artifact}/{version}/{artifact}-{version}.module");
-    let module_cache = m2_cache.join(&module_rel);
+    let module_cache = m2_join(m2_cache, &module_rel)?;
     let pom_rel = format!("{g_path}/{artifact}/{version}/{artifact}-{version}.pom");
-    let pom_cache = m2_cache.join(&pom_rel);
+    let pom_cache = m2_join(m2_cache, &pom_rel)?;
 
     if module_cache.is_file() {
         if let Ok(text) = fs::read_to_string(&module_cache) {
@@ -513,7 +575,9 @@ fn prefetch_one_meta(
             match curl_get_text_resilient(&mod_url) {
                 FetchTextOutcome::Found(body) => {
                     let _ = write_cached(&module_cache, &body);
-                    let _ = write_cached(&m2_cache.join(format!("{module_rel}.repo")), repo);
+                    if let Ok(repo_file) = m2_join(m2_cache, &format!("{module_rel}.repo")) {
+                        let _ = write_cached(&repo_file, repo);
+                    }
                     if let Some((ag, am, av)) = extract_redirect_target(&body) {
                         return prefetch_one_meta(
                             &ag,
@@ -543,7 +607,9 @@ fn prefetch_one_meta(
         match curl_get_text_resilient(&pom_url) {
             FetchTextOutcome::Found(body) => {
                 let _ = write_cached(&pom_cache, &body);
-                let _ = write_cached(&m2_cache.join(format!("{pom_rel}.repo")), repo);
+                if let Ok(repo_file) = m2_join(m2_cache, &format!("{pom_rel}.repo")) {
+                    let _ = write_cached(&repo_file, repo);
+                }
                 return Ok(());
             }
             FetchTextOutcome::NetworkError(e) => {
@@ -720,12 +786,13 @@ fn fetch_artifact_meta(
             "Too many available-at redirects for {group}:{artifact}:{version}"
         ));
     }
+    validate_maven_coord(group, artifact, version)?;
 
     let g_path = group.replace('.', "/");
     let module_rel = format!("{g_path}/{artifact}/{version}/{artifact}-{version}.module");
-    let module_cache = ctx.m2_cache.join(&module_rel);
+    let module_cache = m2_join(ctx.m2_cache, &module_rel)?;
     let pom_rel = format!("{g_path}/{artifact}/{version}/{artifact}-{version}.pom");
-    let pom_cache = ctx.m2_cache.join(&pom_rel);
+    let pom_cache = m2_join(ctx.m2_cache, &pom_rel)?;
 
     if !module_cache.is_file() && !pom_cache.is_file() && !ctx.offline {
         prefetch_one_meta(
@@ -742,7 +809,7 @@ fn fetch_artifact_meta(
 
     let (module_json_opt, matched_repo) = if module_cache.is_file() {
         let text = fs::read_to_string(&module_cache).ok();
-        let repo_file = ctx.m2_cache.join(format!("{module_rel}.repo"));
+        let repo_file = m2_join(ctx.m2_cache, &format!("{module_rel}.repo"))?;
         let repo = fs::read_to_string(&repo_file)
             .ok()
             .map(|s| s.trim().to_string())
@@ -841,7 +908,7 @@ fn fetch_artifact_meta(
     // Fallback: Maven pom.xml
     let (pom_opt, matched_repo) = if pom_cache.is_file() {
         let text = fs::read_to_string(&pom_cache).ok();
-        let repo_file = ctx.m2_cache.join(format!("{pom_rel}.repo"));
+        let repo_file = m2_join(ctx.m2_cache, &format!("{pom_rel}.repo"))?;
         let repo = fs::read_to_string(&repo_file)
             .ok()
             .map(|s| s.trim().to_string())
@@ -863,7 +930,9 @@ fn fetch_artifact_meta(
             let pom_url = format!("{}/{pom_rel}", repo.trim_end_matches('/'));
             if let FetchTextOutcome::Found(body) = curl_get_text_resilient(&pom_url) {
                 let _ = write_cached(&pom_cache, &body);
-                let _ = write_cached(&ctx.m2_cache.join(format!("{pom_rel}.repo")), repo);
+                if let Ok(repo_file) = m2_join(ctx.m2_cache, &format!("{pom_rel}.repo")) {
+                    let _ = write_cached(&repo_file, repo);
+                }
                 found = (Some(body), Some(repo.to_string()));
                 break;
             }
@@ -1016,6 +1085,9 @@ fn extract_gmm_deps(variant: &JsonValue) -> Vec<DepSpec> {
             continue;
         };
         let ver = extract_gmm_version(d.get("version")).unwrap_or_default();
+        if !coordinate_is_safe(g, m, &ver) {
+            continue;
+        }
         deps.push(DepSpec {
             group: g.to_string(),
             artifact: m.to_string(),
@@ -1033,17 +1105,86 @@ fn extract_gmm_version(v: Option<&JsonValue>) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// Removes `<!-- ... -->` comments so tag searches never match inside them.
+fn strip_xml_comments(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    loop {
+        match rest.find("<!--") {
+            Some(start) => {
+                out.push_str(&rest[..start]);
+                match rest[start + 4..].find("-->") {
+                    Some(end) => {
+                        rest = &rest[start + 4 + end + 3..];
+                    }
+                    None => break, // unterminated comment: drop the remainder
+                }
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Returns the inner text of the first `<open>...</close>` block, if present.
+fn extract_xml_block(xml: &str, open: &str, close: &str) -> Option<String> {
+    let start = xml.find(open)? + open.len();
+    let end = xml[start..].find(close)? + start;
+    Some(xml[start..end].to_string())
+}
+
+/// Removes the first `<open>...</close>` block from `xml` (no-op if absent).
+fn remove_first_xml_block(xml: &str, open: &str, close: &str) -> String {
+    let Some(start) = xml.find(open) else {
+        return xml.to_string();
+    };
+    let Some(end_rel) = xml[start..].find(close) else {
+        return xml.to_string();
+    };
+    let end = start + end_rel + close.len();
+    let mut out = String::with_capacity(xml.len() - (end - start));
+    out.push_str(&xml[..start]);
+    out.push_str(&xml[end..]);
+    out
+}
+
+/// Finds the closing `>` of a tag starting at `s` (which begins just after
+/// `<`), ignoring `>` inside quoted attribute values. Returns its index.
+fn find_xml_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (idx, ch) in s.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '>' => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn parse_pom_deps(pom_xml: &str, project_version: &str) -> Vec<DepSpec> {
     let mut out = Vec::new();
     let props = parse_pom_properties(pom_xml);
-    let Some(deps_start) = pom_xml.find("<dependencies>") else {
+    // Direct <project><dependencies> only: ignore comments, the
+    // <dependencyManagement> block, and <profiles> blocks.
+    let cleaned = strip_xml_comments(pom_xml);
+    let without_dm = remove_first_xml_block(
+        &cleaned,
+        "<dependencyManagement>",
+        "</dependencyManagement>",
+    );
+    let without_profiles = remove_first_xml_block(&without_dm, "<profiles>", "</profiles>");
+    let Some(block_owned) =
+        extract_xml_block(&without_profiles, "<dependencies>", "</dependencies>")
+    else {
         return out;
     };
-    let rest = &pom_xml[deps_start..];
-    let Some(deps_end) = rest.find("</dependencies>") else {
-        return out;
-    };
-    let block = &rest[..deps_end];
+    let block = block_owned.as_str();
     let mut cursor = 0;
     while let Some(s) = block[cursor..].find("<dependency>") {
         let start = cursor + s;
@@ -1068,6 +1209,9 @@ fn parse_pom_deps(pom_xml: &str, project_version: &str) -> Vec<DepSpec> {
         };
         let raw_v = extract_xml_tag(chunk, "version").unwrap_or_default();
         let v = expand_pom_prop(&raw_v, project_version, &props);
+        if !coordinate_is_safe(&g, &a, &v) {
+            continue;
+        }
         out.push(DepSpec {
             group: g,
             artifact: a,
@@ -1078,11 +1222,13 @@ fn parse_pom_deps(pom_xml: &str, project_version: &str) -> Vec<DepSpec> {
 }
 
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    // Search a comment-stripped copy so commented-out tags never match.
+    let cleaned = strip_xml_comments(xml);
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
-    let s = xml.find(&open)? + open.len();
-    let e = xml[s..].find(&close)?;
-    Some(xml[s..s + e].trim().to_string())
+    let s = cleaned.find(&open)? + open.len();
+    let e = cleaned[s..].find(&close)?;
+    Some(cleaned[s..s + e].trim().to_string())
 }
 
 /// Resolves managed `(group, artifact) -> version` mappings from a Maven BOM coordinate
@@ -1095,6 +1241,8 @@ pub fn resolve_bom_versions(
     if parts.len() != 3 {
         return Err(format!("invalid BOM coordinate '{coord}'"));
     }
+    validate_maven_coord(parts[0], parts[1], parts[2])
+        .map_err(|e| format!("invalid BOM coordinate '{coord}': {e}"))?;
     let m2_cache = shared_cache_dir().join("m2");
     fs::create_dir_all(&m2_cache)
         .map_err(|e| format!("failed to create {}: {e}", m2_cache.display()))?;
@@ -1124,13 +1272,17 @@ fn resolve_bom_recursive(
     depth: usize,
 ) -> Result<(), String> {
     if depth > 3 {
+        eprintln!(
+            "warning: ignoring imported BOM {group}:{artifact}:{version}: import depth exceeds 3"
+        );
         return Ok(());
     }
+    validate_maven_coord(group, artifact, version)?;
     let rel = format!(
         "{}/{artifact}/{version}/{artifact}-{version}.pom",
         group.replace('.', "/")
     );
-    let cached = m2_cache.join(&rel);
+    let cached = m2_join(m2_cache, &rel)?;
     let pom_xml = if cached.is_file() {
         fs::read_to_string(&cached)
             .map_err(|e| format!("failed to read {}: {e}", cached.display()))?
@@ -1148,14 +1300,15 @@ fn resolve_bom_recursive(
     };
 
     let props = parse_pom_properties(&pom_xml);
-    let Some(dm_start) = pom_xml.find("<dependencyManagement>") else {
+    let cleaned = strip_xml_comments(&pom_xml);
+    let Some(dm_block_owned) = extract_xml_block(
+        &cleaned,
+        "<dependencyManagement>",
+        "</dependencyManagement>",
+    ) else {
         return Ok(());
     };
-    let rest = &pom_xml[dm_start..];
-    let Some(dm_end) = rest.find("</dependencyManagement>") else {
-        return Ok(());
-    };
-    let dm_block = &rest[..dm_end];
+    let dm_block = dm_block_owned.as_str();
     let mut cursor = 0;
     while let Some(s) = dm_block[cursor..].find("<dependency>") {
         let start = cursor + s;
@@ -1180,7 +1333,13 @@ fn resolve_bom_recursive(
         }
         let scope = extract_xml_tag(chunk, "scope").unwrap_or_default();
         if scope == "import" {
-            let _ = resolve_bom_recursive(&g, &a, &v, repos, m2_cache, out, depth + 1);
+            if !coordinate_is_safe(&g, &a, &v) {
+                eprintln!("warning: ignoring unsafe imported BOM coordinate {g}:{a}:{v}");
+                continue;
+            }
+            if let Err(e) = resolve_bom_recursive(&g, &a, &v, repos, m2_cache, out, depth + 1) {
+                eprintln!("warning: ignoring imported BOM {g}:{a}:{v}: {e}");
+            }
         } else {
             out.entry((g, a)).or_insert(v);
         }
@@ -1190,25 +1349,65 @@ fn resolve_bom_recursive(
 
 fn parse_pom_properties(pom_xml: &str) -> HashMap<String, String> {
     let mut props = HashMap::new();
-    let Some(ps) = pom_xml.find("<properties>") else {
+    let cleaned = strip_xml_comments(pom_xml);
+
+    // Expose the <parent> version under the usual Maven property names so
+    // ${project.parent.version} / ${parent.version} can be expanded.
+    if let Some(parent_block) = extract_xml_block(&cleaned, "<parent>", "</parent>") {
+        if let Some(parent_version) = extract_xml_tag(&parent_block, "version") {
+            if !parent_version.is_empty() {
+                props.insert("project.parent.version".to_string(), parent_version.clone());
+                props.insert("parent.version".to_string(), parent_version);
+            }
+        }
+    }
+
+    let Some(block_owned) = extract_xml_block(&cleaned, "<properties>", "</properties>") else {
         return props;
     };
-    let rest = &pom_xml[ps + "<properties>".len()..];
-    let Some(pe) = rest.find("</properties>") else {
-        return props;
-    };
-    let block = &rest[..pe];
+    let block = block_owned.as_str();
     let mut cursor = 0;
     while let Some(lt) = block[cursor..].find('<') {
         let start = cursor + lt + 1;
-        if block[start..].starts_with('/') || block[start..].starts_with('!') {
+        let after_lt = &block[start..];
+        if after_lt.starts_with('/') {
             cursor = start + 1;
             continue;
         }
-        let Some(gt) = block[start..].find('>') else {
+        if after_lt.starts_with('!') {
+            // Comment remnants or `<!...>` declarations: skip the whole
+            // construct instead of advancing a single byte into it.
+            if after_lt.starts_with("!--") {
+                match block[start..].find("-->") {
+                    Some(end) => cursor = start + end + 3,
+                    None => break,
+                }
+            } else {
+                match find_xml_tag_end(after_lt) {
+                    Some(rel) => cursor = start + rel + 1,
+                    None => break,
+                }
+            }
+            continue;
+        }
+        let Some(gt) = find_xml_tag_end(after_lt) else {
             break;
         };
-        let tag = block[start..start + gt].trim();
+        let tag_raw = block[start..start + gt].trim();
+        if tag_raw.ends_with('/') {
+            // Self-closing property tag: no value to record.
+            cursor = start + gt + 1;
+            continue;
+        }
+        let tag = tag_raw
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if tag.is_empty() {
+            cursor = start + gt + 1;
+            continue;
+        }
         let close = format!("</{tag}>");
         let val_start = start + gt + 1;
         let Some(val_end_rel) = block[val_start..].find(&close) else {
@@ -1222,16 +1421,41 @@ fn parse_pom_properties(pom_xml: &str) -> HashMap<String, String> {
     props
 }
 
+/// Expands every `${...}` placeholder in `raw`, resolving the innermost
+/// placeholder first (handles nested forms like `${${name}}`), then
+/// re-scanning so chained property values (`${a}` -> `${b}` -> `1.0`) and
+/// embedded placeholders (`prefix-${v}-suffix`) are fully expanded.
+/// `${project.version}`/`${pom.version}` map to `project_version`; parent
+/// versions come from `props` (see `parse_pom_properties`). Unknown names
+/// are left untouched. Iteration is bounded to avoid cycles.
 fn expand_pom_prop(raw: &str, project_version: &str, props: &HashMap<String, String>) -> String {
-    if raw == "${project.version}" {
-        return project_version.to_string();
-    }
-    if let Some(name) = raw.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
-        if let Some(v) = props.get(name) {
-            return v.clone();
+    let mut current = raw.to_string();
+    for _ in 0..16 {
+        let Some(close_rel) = current.find('}') else {
+            break;
+        };
+        let before = &current[..close_rel];
+        let Some(open_rel) = before.rfind("${") else {
+            break;
+        };
+        let name = &current[open_rel + 2..close_rel];
+        let replacement = match name {
+            "project.version" | "pom.version" => Some(project_version.to_string()),
+            _ => props.get(name).cloned(),
+        };
+        let Some(replacement) = replacement else {
+            break; // unknown placeholder: leave the text as-is
+        };
+        let mut next = String::with_capacity(current.len());
+        next.push_str(&current[..open_rel]);
+        next.push_str(&replacement);
+        next.push_str(&current[close_rel + 1..]);
+        if next == current {
+            break;
         }
+        current = next;
     }
-    raw.to_string()
+    current
 }
 
 #[cfg(test)]
@@ -1269,14 +1493,24 @@ fn curl_get_text_resilient(url: &str) -> FetchTextOutcome {
     let mut last_err = String::new();
     for attempt in 0..MAX_META_ATTEMPTS {
         let mut cmd = Command::new("curl");
-        cmd.args(["-fsSL", "--connect-timeout", "6", "--max-time", "20"]);
+        cmd.args([
+            "-fsSL",
+            "--connect-timeout",
+            "6",
+            "--max-time",
+            "20",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+        ]);
         if use_http11 {
             cmd.arg("--http1.1");
         }
         if use_ipv4 {
             cmd.arg("-4");
         }
-        cmd.arg(url);
+        cmd.arg("--").arg(url);
         let out = match cmd.output() {
             Ok(o) => o,
             Err(e) => return FetchTextOutcome::NetworkError(format!("failed to spawn curl: {e}")),
@@ -1284,7 +1518,9 @@ fn curl_get_text_resilient(url: &str) -> FetchTextOutcome {
         if out.status.success() {
             return match String::from_utf8(out.stdout) {
                 Ok(s) => FetchTextOutcome::Found(s),
-                Err(_) => FetchTextOutcome::NotFound,
+                Err(e) => FetchTextOutcome::NetworkError(format!(
+                    "invalid UTF-8 in response from {url}: {e}"
+                )),
             };
         }
         let code = out.status.code();
@@ -1330,6 +1566,10 @@ fn run_curl_download(
         "25",
         "--max-time",
         "120",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
     ]);
     if force_http11 {
         cmd.arg("--http1.1");
@@ -1340,7 +1580,7 @@ fn run_curl_download(
     if resume {
         cmd.args(["-C", "-"]);
     }
-    cmd.arg("-o").arg(tmp).arg(url);
+    cmd.arg("-o").arg(tmp).arg("--").arg(url);
 
     let out = cmd
         .output()
@@ -1359,11 +1599,15 @@ fn try_seed_from_legacy_m2(legacy_m2: &Path, shared_m2: &Path, rel_path: &str) -
     if legacy_m2 == shared_m2 {
         return false;
     }
-    let src = legacy_m2.join(rel_path);
+    let Ok(src) = m2_join(legacy_m2, rel_path) else {
+        return false;
+    };
     if !src.is_file() {
         return false;
     }
-    let dst = shared_m2.join(rel_path);
+    let Ok(dst) = m2_join(shared_m2, rel_path) else {
+        return false;
+    };
     if dst.is_file() {
         return true;
     }
@@ -1391,8 +1635,208 @@ fn try_seed_from_legacy_m2(legacy_m2: &Path, shared_m2: &Path, rel_path: &str) -
     dst.is_file()
 }
 
+/// Minimal streaming SHA-1 (for Maven `.sha1` checksum sidecars; the crate
+/// otherwise only needs SHA-256).
+struct Sha1 {
+    state: [u32; 5],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha1 {
+    fn new() -> Self {
+        Self {
+            state: [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (
+            self.state[0],
+            self.state[1],
+            self.state[2],
+            self.state[3],
+            self.state[4],
+        );
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let tmp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = tmp;
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len += data.len() as u64;
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            if data.len() < need {
+                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+                self.buf_len += data.len();
+                return;
+            }
+            self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+            data = &data[need..];
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finish_hex(mut self) -> String {
+        let bit_len = self.total_len * 8;
+        self.update(&[0x80]);
+        if self.buf_len > 56 {
+            let pad_end = self.buf_len;
+            self.buf[pad_end..64].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+        let mut out = String::with_capacity(40);
+        for word in self.state {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{word:08x}");
+        }
+        out
+    }
+}
+
+fn sha1_file(path: &Path) -> Result<String, String> {
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let mut h = Sha1::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finish_hex())
+}
+
+/// Extracts the hex digest (first whitespace-separated token) from a Maven
+/// checksum sidecar body, validating its length and alphabet.
+fn parse_checksum_sidecar(body: &str, hex_len: usize) -> Option<String> {
+    let token = body.split_whitespace().next()?;
+    if token.len() == hex_len && token.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Fetches the expected checksum for `url` from the Maven `.sha256` (else
+/// `.sha1`) sidecar of the same repository. `None` when the repository does
+/// not publish one (or it cannot be fetched).
+fn fetch_expected_checksum(url: &str) -> Option<(&'static str, String)> {
+    for (suffix, algo, hex_len) in [(".sha256", "sha256", 64usize), (".sha1", "sha1", 40usize)] {
+        if let FetchTextOutcome::Found(body) = curl_get_text_resilient(&format!("{url}{suffix}")) {
+            if let Some(hex) = parse_checksum_sidecar(&body, hex_len) {
+                return Some((algo, hex));
+            }
+        }
+    }
+    None
+}
+
+/// Verifies a freshly downloaded file against its repository checksum
+/// sidecar when one exists. A mismatch is a hard error.
+fn verify_download_checksum(url: &str, path: &Path) -> Result<(), String> {
+    let Some((algo, expected)) = fetch_expected_checksum(url) else {
+        return Ok(());
+    };
+    let actual = if algo == "sha256" {
+        sha256_file(path)?
+    } else {
+        sha1_file(path)?
+    };
+    if actual != expected {
+        return Err(format!(
+            "checksum mismatch for {url}: expected {algo} {expected}, got {actual}"
+        ));
+    }
+    Ok(())
+}
+
+/// Removes `.part.*` temp files for `dest` left by earlier (crashed) runs,
+/// keeping only the current attempt's temp file.
+fn cleanup_stale_part_files(dest: &Path, current_tmp: &Path) {
+    let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    let Some(stem) = dest.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let prefix = format!("{stem}.part.");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == current_tmp {
+            continue;
+        }
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 fn download_to_file_resilient(url: &str, dest: &Path) -> Result<u64, String> {
-    if let Some(parent) = dest.parent() {
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
@@ -1405,6 +1849,7 @@ fn download_to_file_resilient(url: &str, dest: &Path) -> Result<u64, String> {
         dest.display(),
         std::process::id()
     ));
+    cleanup_stale_part_files(dest, &tmp);
     let mut force_http11 = false;
     let mut force_ipv4 = false;
     let mut last_code = None;
@@ -1418,9 +1863,17 @@ fn download_to_file_resilient(url: &str, dest: &Path) -> Result<u64, String> {
             (code, msg) = run_curl_download(url, &tmp, false, force_http11, force_ipv4)?;
         }
         if code == Some(0) {
+            // Verify against the repository checksum sidecar (when published)
+            // before the artifact is committed to the cache.
+            if let Err(e) = verify_download_checksum(url, &tmp) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
             let size = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-            fs::rename(&tmp, dest)
-                .map_err(|e| format!("failed to finalize {}: {e}", dest.display()))?;
+            if let Err(e) = fs::rename(&tmp, dest) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("failed to finalize {}: {e}", dest.display()));
+            }
             return Ok(size);
         }
 
@@ -1460,7 +1913,7 @@ fn download_to_file_resilient(url: &str, dest: &Path) -> Result<u64, String> {
 }
 
 fn write_cached(path: &Path, body: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
@@ -1473,11 +1926,46 @@ fn write_cached(path: &Path, body: &str) -> Result<(), String> {
         path.display(),
         std::process::id()
     ));
-    fs::write(&tmp, body).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    if let Err(e) = fs::write(&tmp, body) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to write {}: {e}", tmp.display()));
+    }
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("failed to finalize {}: {e}", path.display())
     })
+}
+
+/// True when the lockfile's header names exactly this roots key. A mismatch
+/// (roots/repos/excludes/bundled Kotlin changed) means the lockfile is stale
+/// and may be regenerated; a match means load failures must fail the build.
+fn lockfile_roots_key_matches(lockfile: &Path, expected_roots_key: &str) -> bool {
+    let Ok(mut file) = fs::File::open(lockfile) else {
+        return false;
+    };
+    let mut first_line = String::new();
+    let mut buf = [0u8; 512];
+    // Read just the first line (header is short) without loading the file.
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let text = String::from_utf8_lossy(&buf[..n]);
+                match text.find('\n') {
+                    Some(pos) => {
+                        first_line.push_str(&text[..pos]);
+                        break;
+                    }
+                    None => first_line.push_str(&text),
+                }
+                if first_line.len() > 512 {
+                    break;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    first_line.trim() == format!("# rbuild-lock-v1 roots={expected_roots_key}")
 }
 
 fn try_load_lockfile(
@@ -1520,6 +2008,13 @@ fn try_load_lockfile(
         let url = cols[1];
         let sha256 = cols[2];
         let ext = cols[3];
+        validate_maven_coord(group, artifact, version)
+            .map_err(|e| format!("malformed lockfile entry '{trimmed}': {e}"))?;
+        if ext.is_empty() || ext.len() > 16 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(format!(
+                "malformed lockfile entry '{trimmed}': unsafe extension"
+            ));
+        }
         let rel = format!(
             "{}/{}/{}/{}-{}.{}",
             group.replace('.', "/"),
@@ -1529,7 +2024,7 @@ fn try_load_lockfile(
             version,
             ext
         );
-        let local_path = m2_cache.join(&rel);
+        let local_path = m2_join(m2_cache, &rel)?;
         if !local_path.is_file() {
             if let Some(leg) = legacy_m2 {
                 let _ = try_seed_from_legacy_m2(leg, m2_cache, &rel);
@@ -1648,7 +2143,7 @@ fn write_lockfile(
             a.group, a.artifact, a.version, a.url, a.sha256, a.ext
         ));
     }
-    fs::write(lockfile, out).map_err(|e| format!("failed to write {}: {e}", lockfile.display()))
+    write_file_atomic(lockfile, out.as_bytes())
 }
 
 fn split_version_core_and_pre(s: &str) -> (&str, Option<&str>) {
@@ -1877,5 +2372,111 @@ mod tests {
         assert_eq!(meta.ext, "jar");
         assert!(meta.url.ends_with("/com/example/demo/1.0.0/demo-1.0.0.jar"));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sha1_file_matches_known_vectors() {
+        let base = std::env::temp_dir().join(format!("rbuild_sha1_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cases: &[(&[u8], &str)] = &[
+            (b"", "da39a3ee5e6b4b0d3255bfef95601890afd80709"),
+            (b"abc", "a9993e364706816aba3e25717850c26c9cd0d89d"),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+            ),
+        ];
+        for (idx, (data, expected)) in cases.iter().enumerate() {
+            let p = base.join(format!("case{idx}.bin"));
+            fs::write(&p, data).unwrap();
+            assert_eq!(sha1_file(&p).unwrap(), *expected);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn maven_paths_reject_traversal() {
+        let base = Path::new("/tmp/m2");
+        assert!(m2_join(base, "com/example/foo/1.0/foo-1.0.jar").is_ok());
+        for bad in [
+            "../evil.jar",
+            "com/../../evil.jar",
+            "/abs/evil.jar",
+            "com/./evil.jar",
+        ] {
+            assert!(m2_join(base, bad).is_err(), "expected rejection of {bad}");
+        }
+        assert!(coordinate_is_safe("androidx.core", "core-ktx", "1.15.0"));
+        assert!(!coordinate_is_safe("../../evil", "x", "1.0"));
+        assert!(!coordinate_is_safe("com.example", "../evil", "1.0"));
+        assert!(!coordinate_is_safe("com.example", "foo", "../../1.0"));
+        assert!(!coordinate_is_safe("com.example", "foo", "1.0/../../x"));
+        assert!(!coordinate_is_safe("com.example", "foo\\bar", "1.0"));
+        assert!(!coordinate_is_safe("com.example", "foo", "/abs"));
+        assert!(coordinate_is_safe("com.example", "foo", "")); // filled later
+    }
+
+    #[test]
+    fn parses_checksum_sidecars() {
+        assert_eq!(
+            parse_checksum_sidecar("ABCDEF0123  foo.jar\n", 10).as_deref(),
+            Some("abcdef0123")
+        );
+        assert_eq!(parse_checksum_sidecar("abc", 40), None);
+        assert_eq!(parse_checksum_sidecar("zzzz", 4), None);
+        assert_eq!(parse_checksum_sidecar("", 64), None);
+    }
+
+    #[test]
+    fn pom_parsing_ignores_comments_dm_and_profiles() {
+        let pom = r#"<project>
+          <!-- <dependencies><dependency><groupId>bad</groupId><artifactId>bad</artifactId><version>1</version></dependency></dependencies> -->
+          <dependencyManagement><dependencies>
+            <dependency><groupId>managed</groupId><artifactId>only</artifactId><version>9.9</version></dependency>
+          </dependencies></dependencyManagement>
+          <profiles><profile><dependencies>
+            <dependency><groupId>prof</groupId><artifactId>only</artifactId><version>8.8</version></dependency>
+          </dependencies></profile></profiles>
+          <dependencies>
+            <dependency><groupId>real</groupId><artifactId>dep</artifactId><version>${ver}</version></dependency>
+            <dependency><groupId>../evil</groupId><artifactId>dep</artifactId><version>1.0</version></dependency>
+          </dependencies>
+          <properties><ver>1.2.3</ver></properties>
+        </project>"#;
+        let deps = parse_pom_deps(pom, "0.0");
+        assert_eq!(deps.len(), 1, "{deps:?}");
+        assert_eq!(deps[0].group, "real");
+        assert_eq!(deps[0].version, "1.2.3");
+        // Properties: commented fake tag must not be recorded.
+        let props = parse_pom_properties(
+            "<properties><!-- <ver>0.0</ver> --><ver>1.2.3</ver></properties>",
+        );
+        assert_eq!(props.get("ver").map(|s| s.as_str()), Some("1.2.3"));
+    }
+
+    #[test]
+    fn expand_pom_prop_handles_chained_nested_and_parent() {
+        let mut props = HashMap::new();
+        props.insert("a".to_string(), "${b}".to_string());
+        props.insert("b".to_string(), "2.0".to_string());
+        props.insert("name".to_string(), "a".to_string());
+        assert_eq!(expand_pom_prop("${a}", "9.9", &props), "2.0");
+        assert_eq!(expand_pom_prop("${${name}}", "9.9", &props), "2.0");
+        assert_eq!(expand_pom_prop("v-${b}-x", "9.9", &props), "v-2.0-x");
+        assert_eq!(expand_pom_prop("${project.version}", "9.9", &props), "9.9");
+        assert_eq!(expand_pom_prop("${pom.version}", "9.9", &props), "9.9");
+        assert_eq!(expand_pom_prop("${unknown}", "9.9", &props), "${unknown}");
+        // Parent version exposed via parse_pom_properties.
+        let pom = "<project><parent><groupId>p</groupId><artifactId>p</artifactId><version>3.4.5</version></parent></project>";
+        let pprops = parse_pom_properties(pom);
+        assert_eq!(
+            expand_pom_prop("${project.parent.version}", "9.9", &pprops),
+            "3.4.5"
+        );
+        assert_eq!(
+            expand_pom_prop("${parent.version}", "9.9", &pprops),
+            "3.4.5"
+        );
     }
 }

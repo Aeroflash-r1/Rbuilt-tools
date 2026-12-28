@@ -14,6 +14,11 @@ pub const ELF_PAGE_SIZE_16K: u64 = 16_384;
 /// Inspects an ELF shared library buffer and returns the minimum `p_align`
 /// across all `PT_LOAD` (`p_type == 1`) program headers.
 /// Android 15+ requires `p_align >= 16384` (16 KB) on 64-bit ABIs.
+/// Converts a 64-bit ELF offset to `usize` without truncation on 32-bit hosts.
+fn usize_from_u64(v: u64) -> Result<usize, String> {
+    usize::try_from(v).map_err(|_| "ELF offset does not fit in target pointer size".to_string())
+}
+
 pub fn check_elf_16k_alignment(bytes: &[u8]) -> Result<u64, String> {
     if bytes.len() < 52 || &bytes[0..4] != b"\x7fELF" {
         return Err("not a valid ELF binary".to_string());
@@ -33,17 +38,23 @@ pub fn check_elf_16k_alignment(bytes: &[u8]) -> Result<u64, String> {
             if bytes.len() < 64 {
                 return Err("truncated ELF64 header".to_string());
             }
-            let phoff = read_u64(bytes, 32, le)? as usize;
+            let phoff = usize_from_u64(read_u64(bytes, 32, le)?)?;
             let phentsize = read_u16(bytes, 54, le)? as usize;
             let phnum = read_u16(bytes, 56, le)? as usize;
             if phentsize < 56 {
                 return Err(format!("invalid ELF64 phentsize {phentsize}"));
             }
             for i in 0..phnum {
-                let off = phoff
-                    .checked_add(i * phentsize)
+                let rel = i
+                    .checked_mul(phentsize)
                     .ok_or_else(|| "ELF64 phdr offset overflow".to_string())?;
-                if off + 56 > bytes.len() {
+                let off = phoff
+                    .checked_add(rel)
+                    .ok_or_else(|| "ELF64 phdr offset overflow".to_string())?;
+                let entry_end = off
+                    .checked_add(56)
+                    .ok_or_else(|| "ELF64 phdr offset overflow".to_string())?;
+                if entry_end > bytes.len() {
                     return Err("truncated ELF64 program header table".to_string());
                 }
                 let p_type = read_u32(bytes, off, le)?;
@@ -62,10 +73,16 @@ pub fn check_elf_16k_alignment(bytes: &[u8]) -> Result<u64, String> {
                 return Err(format!("invalid ELF32 phentsize {phentsize}"));
             }
             for i in 0..phnum {
-                let off = phoff
-                    .checked_add(i * phentsize)
+                let rel = i
+                    .checked_mul(phentsize)
                     .ok_or_else(|| "ELF32 phdr offset overflow".to_string())?;
-                if off + 32 > bytes.len() {
+                let off = phoff
+                    .checked_add(rel)
+                    .ok_or_else(|| "ELF32 phdr offset overflow".to_string())?;
+                let entry_end = off
+                    .checked_add(32)
+                    .ok_or_else(|| "ELF32 phdr offset overflow".to_string())?;
+                if entry_end > bytes.len() {
                     return Err("truncated ELF32 program header table".to_string());
                 }
                 let p_type = read_u32(bytes, off, le)?;
@@ -301,21 +318,30 @@ pub fn read_elf_machine_and_interp(bytes: &[u8]) -> Result<(u16, Option<String>)
             if bytes.len() < 64 {
                 return Err("truncated ELF64 header".to_string());
             }
-            let phoff = read_u64(bytes, 32, le)? as usize;
+            let Ok(phoff) = usize_from_u64(read_u64(bytes, 32, le)?) else {
+                return Ok((e_machine, None));
+            };
             let phentsize = read_u16(bytes, 54, le)? as usize;
             let phnum = read_u16(bytes, 56, le)? as usize;
             if phentsize >= 56 {
                 for i in 0..phnum {
-                    let Some(off) = phoff.checked_add(i * phentsize) else {
+                    let Some(rel) = i.checked_mul(phentsize) else {
                         break;
                     };
-                    if off + 56 > bytes.len() {
+                    let Some(off) = phoff.checked_add(rel) else {
+                        break;
+                    };
+                    if off.checked_add(56).is_none_or(|end| end > bytes.len()) {
                         break;
                     }
                     let p_type = read_u32(bytes, off, le)?;
                     if p_type == 3 {
-                        let p_offset = read_u64(bytes, off + 8, le)? as usize;
-                        let p_filesz = read_u64(bytes, off + 32, le)? as usize;
+                        let (Ok(p_offset), Ok(p_filesz)) = (
+                            usize_from_u64(read_u64(bytes, off + 8, le)?),
+                            usize_from_u64(read_u64(bytes, off + 32, le)?),
+                        ) else {
+                            continue;
+                        };
                         if let Some(end) = p_offset.checked_add(p_filesz) {
                             if end <= bytes.len() {
                                 let raw = &bytes[p_offset..end];
@@ -334,10 +360,13 @@ pub fn read_elf_machine_and_interp(bytes: &[u8]) -> Result<(u16, Option<String>)
             let phnum = read_u16(bytes, 44, le)? as usize;
             if phentsize >= 32 {
                 for i in 0..phnum {
-                    let Some(off) = phoff.checked_add(i * phentsize) else {
+                    let Some(rel) = i.checked_mul(phentsize) else {
                         break;
                     };
-                    if off + 32 > bytes.len() {
+                    let Some(off) = phoff.checked_add(rel) else {
+                        break;
+                    };
+                    if off.checked_add(32).is_none_or(|end| end > bytes.len()) {
                         break;
                     }
                     let p_type = read_u32(bytes, off, le)?;
@@ -582,6 +611,183 @@ fn build_cpp_clang_args(
     args
 }
 
+/// Validates the configured native library base name and returns the output
+/// file name (`lib<name>.so`). Names containing path separators, traversal,
+/// or control characters are rejected so the file always lands in the ABI dir.
+fn validate_native_lib_name(name: &str) -> Result<String, String> {
+    let safe = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains(['/', '\\'])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !safe {
+        return Err(format!(
+            "invalid native_lib name '{name}' (expected a plain library base name without path separators)"
+        ));
+    }
+    Ok(format!("lib{name}.so"))
+}
+
+/// Runs `llvm-strip --strip-unneeded` and surfaces spawn/non-zero failures.
+fn run_llvm_strip(llvm_strip: &Path, target: &Path) -> Result<(), String> {
+    let out = Command::new(llvm_strip)
+        .arg("--strip-unneeded")
+        .arg(target)
+        .output()
+        .map_err(|e| format!("failed to spawn {}: {e}", llvm_strip.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "llvm-strip failed for {} with {}\nstdout:\n{}\nstderr:\n{}",
+            target.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies a freshly compiled `.so` really is 16 KB page aligned.
+fn verify_compiled_16k_alignment(path: &Path, abi: &str, module_name: &str) -> Result<(), String> {
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read compiled {}: {e}", path.display()))?;
+    let align = check_elf_16k_alignment(&bytes).map_err(|e| {
+        format!(
+            "[ndk {abi} :{module_name}] cannot verify {}: {e}",
+            path.display()
+        )
+    })?;
+    if align < ELF_PAGE_SIZE_16K {
+        return Err(format!(
+            "[ndk {abi} :{module_name}] compiled {} has PT_LOAD p_align={align} < 16384 (not 16 KB aligned despite max-page-size; check linker/NDK version)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Extracts string literals from `rustflags = [ ... ]` assignments that apply
+/// to this build (`[build]` or `[target.<rust_target>]`) in a cargo config
+/// file body. Multi-line arrays are supported.
+fn extract_rustflags_from_cargo_config(text: &str, rust_target: &str) -> Vec<String> {
+    let target_section = format!("target.{rust_target}");
+    let target_section_quoted = format!("target.\"{rust_target}\"");
+    let applies = |section: &str| {
+        section == "build" || section == target_section || section == target_section_quoted
+    };
+
+    let mut flags = Vec::new();
+    let mut section = String::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if let Some(hdr) = trimmed.strip_prefix('[') {
+            if let Some(end) = hdr.find(']') {
+                section = hdr[..end]
+                    .trim()
+                    .trim_matches('\'')
+                    .trim_matches('"')
+                    .to_string();
+                // Re-check quoted triple form: target."aarch64-..." keeps quotes
+                // around the triple in the raw header text.
+                let raw_section = hdr[..end].trim();
+                if applies(raw_section) {
+                    section = raw_section.to_string();
+                }
+                continue;
+            }
+        }
+        if !applies(&section) {
+            continue;
+        }
+        let Some(eq) = trimmed.find('=') else {
+            continue;
+        };
+        if trimmed[..eq].trim() != "rustflags" {
+            continue;
+        }
+        // Collect the array body (may span lines), then take quoted strings.
+        let mut body = trimmed[eq + 1..].to_string();
+        while !body.contains(']') {
+            match lines.next() {
+                Some(next) => {
+                    body.push('\n');
+                    body.push_str(next);
+                }
+                None => break,
+            }
+        }
+        let mut chars = body.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '"' && c != '\'' {
+                continue;
+            }
+            let quote = c;
+            let mut lit = String::new();
+            let mut escaped = false;
+            for ch in chars.by_ref() {
+                if escaped {
+                    lit.push(ch);
+                    escaped = false;
+                } else if ch == '\\' && quote == '"' {
+                    escaped = true;
+                } else if ch == quote {
+                    break;
+                } else {
+                    lit.push(ch);
+                }
+            }
+            if !lit.is_empty() {
+                flags.push(lit);
+            }
+        }
+    }
+    flags
+}
+
+/// Combines Cargo rustflags from all sources instead of clobbering config
+/// file flags: flags in `.cargo/config[.toml]` files under `rust_dir` (and
+/// its ancestors) are preserved, existing environment flags are kept, and
+/// rbuild's own link-arg flags are appended. The result is encoded for
+/// `CARGO_ENCODED_RUSTFLAGS` (unit-separator joined).
+fn effective_cargo_rustflags(
+    rust_dir: &Path,
+    rust_target: &str,
+    our_flags: &[String],
+    env_encoded: Option<&str>,
+    env_plain: Option<&str>,
+) -> String {
+    let mut flags: Vec<String> = Vec::new();
+    // Config files, furthest ancestor first (cargo config discovery order).
+    let mut ancestors: Vec<&Path> = rust_dir.ancestors().collect();
+    ancestors.reverse();
+    for dir in ancestors {
+        for name in ["config.toml", "config"] {
+            let cfg = dir.join(".cargo").join(name);
+            if let Ok(text) = fs::read_to_string(&cfg) {
+                flags.extend(extract_rustflags_from_cargo_config(&text, rust_target));
+            }
+        }
+    }
+    if let Some(enc) = env_encoded {
+        flags.extend(
+            enc.split('\u{1f}')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
+        );
+    }
+    if let Some(plain) = env_plain {
+        flags.extend(plain.split_whitespace().map(|s| s.to_string()));
+    }
+    flags.extend(our_flags.iter().cloned());
+    flags.join("\u{1f}")
+}
+
 /// Compiles optional NDK C/C++ (`c_dir`) and Rust (`rust_dir/Cargo.toml`) native libraries
 /// for all configured ABIs with 16 KB ELF page alignment, cached in CAS.
 /// Returns `Ok(Some((lib_root_dir, so_count, cache_hit)))` when native code exists.
@@ -593,10 +799,19 @@ pub fn build_module_native(
     work_dir: &Path,
     offline: bool,
 ) -> Result<Option<(PathBuf, usize, bool)>, String> {
+    // The library base name becomes a file name under each ABI directory;
+    // reject anything that could traverse out of it (checked even on cache hits).
+    let native_lib_file = validate_native_lib_name(&module.native_lib)?;
     let mut c_files = Vec::new();
-    collect_exts(&module.c_dir, &["c", "cpp", "cc", "cxx"], &mut c_files)?;
+    collect_exts(
+        &module.c_dir,
+        &["c", "cpp", "cc", "cxx", "s", "S"],
+        &mut c_files,
+    )?;
+    c_files.sort();
     let mut c_headers = Vec::new();
-    collect_exts(&module.c_dir, &["h", "hpp"], &mut c_headers)?;
+    collect_exts(&module.c_dir, &["h", "hpp", "inl", "tcc"], &mut c_headers)?;
+    c_headers.sort();
 
     let rust_manifest = module.rust_dir.join("Cargo.toml");
     let has_rust = rust_manifest.is_file();
@@ -625,20 +840,36 @@ pub fn build_module_native(
     }
 
     let mut h = Sha256::new();
-    h.update(b"stage=native-v2\0");
+    h.update(b"stage=native-v3\0");
+    // Delimit every field so field boundaries can never be shifted to craft
+    // a colliding key, and include the effective Rust compiler flags.
     h.update(ndk_dir.to_string_lossy().as_bytes());
+    h.update(b"\0");
     h.update(build_type.as_str().as_bytes());
+    h.update(b"\0");
     h.update(&module.min_sdk.to_le_bytes());
+    h.update(b"\0");
     h.update(module.native_lib.as_bytes());
+    h.update(b"\0");
     h.update(module.c_stl.as_str().as_bytes());
+    h.update(b"\0");
     h.update(if module.page_align_16k {
         b"16k=1"
     } else {
         b"16k=0"
     });
+    h.update(b"\0");
+    h.update(env::var("RUSTFLAGS").unwrap_or_default().as_bytes());
+    h.update(b"\0");
+    h.update(
+        env::var("CARGO_ENCODED_RUSTFLAGS")
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    h.update(b"\0");
     for abi in &module.abis {
         h.update(abi.as_bytes());
-        h.update(b",");
+        h.update(b"\0");
     }
     for f in c_files.iter().chain(c_headers.iter()) {
         let rel = f.strip_prefix(&module.c_dir).unwrap_or(f);
@@ -670,6 +901,7 @@ pub fn build_module_native(
         fs::create_dir_all(&abi_out)
             .map_err(|e| format!("failed to create {}: {e}", abi_out.display()))?;
 
+        let mut stl_copied = false;
         // 1. Compile C/C++ files via NDK clang/clang++.
         if !c_files.is_empty() {
             let has_cpp = c_files.iter().any(|p| {
@@ -679,7 +911,7 @@ pub fn build_module_native(
                 )
             });
             let cc = find_ndk_clang(&llvm_bin, mapping.clang_triple, module.min_sdk, has_cpp)?;
-            let out_so = abi_out.join(format!("lib{}.so", module.native_lib));
+            let out_so = abi_out.join(&native_lib_file);
             let args = build_cpp_clang_args(module, build_type, has_cpp, &out_so, &c_files);
             let out = Command::new(&cc)
                 .args(&args)
@@ -696,10 +928,10 @@ pub fn build_module_native(
                 ));
             }
             if build_type == BuildType::Release && llvm_strip.is_file() {
-                let _ = Command::new(&llvm_strip)
-                    .arg("--strip-unneeded")
-                    .arg(&out_so)
-                    .output();
+                run_llvm_strip(&llvm_strip, &out_so)?;
+            }
+            if module.page_align_16k {
+                verify_compiled_16k_alignment(&out_so, abi, &module.name)?;
             }
             so_count += 1;
 
@@ -708,6 +940,7 @@ pub fn build_module_native(
                 let stl_dst = abi_out.join("libc++_shared.so");
                 fs::copy(&stl_src, &stl_dst)
                     .map_err(|e| format!("failed to copy {}: {e}", stl_dst.display()))?;
+                stl_copied = true;
                 so_count += 1;
             }
         }
@@ -716,16 +949,22 @@ pub fn build_module_native(
         if has_rust {
             let linker = find_ndk_clang(&llvm_bin, mapping.clang_triple, module.min_sdk, false)?;
             let rust_target_dir = work_dir.join("rust-target");
-            let mut rustflags = vec!["-C", "link-arg=-Wl,--build-id=sha1"];
+            let mut rustflags: Vec<String> =
+                vec!["-C".to_string(), "link-arg=-Wl,--build-id=sha1".to_string()];
             if module.page_align_16k {
-                rustflags.extend(["-C", "link-arg=-Wl,-z,max-page-size=16384"]);
+                rustflags.extend([
+                    "-C".to_string(),
+                    "link-arg=-Wl,-z,max-page-size=16384".to_string(),
+                ]);
             }
-            let joined_flags = match env::var("RUSTFLAGS") {
-                Ok(existing) if !existing.trim().is_empty() => {
-                    format!("{existing} {}", rustflags.join(" "))
-                }
-                _ => rustflags.join(" "),
-            };
+            // Merge (never clobber) flags from .cargo/config + environment.
+            let encoded_flags = effective_cargo_rustflags(
+                &module.rust_dir,
+                mapping.rust_target,
+                &rustflags,
+                env::var("CARGO_ENCODED_RUSTFLAGS").ok().as_deref(),
+                env::var("RUSTFLAGS").ok().as_deref(),
+            );
 
             let mut cmd = Command::new("cargo");
             cmd.arg("build")
@@ -742,7 +981,8 @@ pub fn build_module_native(
                 cmd.arg("--offline");
             }
             cmd.env(mapping.cargo_env_key, &linker)
-                .env("RUSTFLAGS", joined_flags);
+                .env_remove("RUSTFLAGS")
+                .env("CARGO_ENCODED_RUSTFLAGS", encoded_flags);
 
             let out = cmd.output().map_err(|e| {
                 format!(
@@ -779,6 +1019,7 @@ pub fn build_module_native(
                     }
                 }
             }
+            built_sos.sort();
             if built_sos.is_empty() {
                 return Err(format!(
                     "Rust crate {} built for {abi} produced no .so library (add crate-type = [\"cdylib\"] under [lib] in Cargo.toml)",
@@ -793,11 +1034,20 @@ pub fn build_module_native(
                 fs::copy(&src_so, &dst_so)
                     .map_err(|e| format!("failed to copy {}: {e}", dst_so.display()))?;
                 if build_type == BuildType::Release && llvm_strip.is_file() {
-                    let _ = Command::new(&llvm_strip)
-                        .arg("--strip-unneeded")
-                        .arg(&dst_so)
-                        .output();
+                    run_llvm_strip(&llvm_strip, &dst_so)?;
                 }
+                if module.page_align_16k {
+                    verify_compiled_16k_alignment(&dst_so, abi, &module.name)?;
+                }
+                so_count += 1;
+            }
+            // C++ may be linked only from a Rust build.rs (no C/C++ sources):
+            // still stage the shared STL the build asked for, once per ABI.
+            if module.c_stl == CppStl::Shared && !stl_copied {
+                let stl_src = find_ndk_shared_stl(&llvm_bin, mapping.sysroot_lib_triple)?;
+                let stl_dst = abi_out.join("libc++_shared.so");
+                fs::copy(&stl_src, &stl_dst)
+                    .map_err(|e| format!("failed to copy {}: {e}", stl_dst.display()))?;
                 so_count += 1;
             }
         }
@@ -1020,5 +1270,85 @@ mod tests {
             NdkHostCompat::ArchMismatch { .. }
         ));
         let _ = fs::remove_dir_all(&ndk);
+    }
+
+    #[test]
+    fn native_lib_names_reject_traversal() {
+        assert_eq!(
+            validate_native_lib_name("native-lib").unwrap(),
+            "libnative-lib.so"
+        );
+        assert_eq!(
+            validate_native_lib_name("my_lib2").unwrap(),
+            "libmy_lib2.so"
+        );
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil",
+            "../../evil",
+            "/abs",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "a..b",
+            "sp ace",
+        ] {
+            assert!(
+                validate_native_lib_name(bad).is_err(),
+                "expected rejection of {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_config_rustflags_are_extracted_per_target() {
+        let text = r#"
+[build]
+rustflags = ["-C", "opt-level=3"]
+[target.aarch64-linux-android]
+rustflags = [
+    "-C",
+    "link-arg=-lm",
+]
+[target.x86_64-linux-android]
+rustflags = ["-C", "opt-level=0"]
+"#;
+        let flags = extract_rustflags_from_cargo_config(text, "aarch64-linux-android");
+        assert_eq!(flags, vec!["-C", "opt-level=3", "-C", "link-arg=-lm"]);
+        // Environment flags are merged, not clobbered.
+        let dir = env::temp_dir().join("rbuild-ndk-rustflags-none");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let encoded = effective_cargo_rustflags(
+            &dir,
+            "aarch64-linux-android",
+            &["-C".to_string(), "ours".to_string()],
+            Some("-C\u{1f}enc"),
+            Some("-C plain"),
+        );
+        assert_eq!(encoded, "-C\u{1f}enc\u{1f}-C\u{1f}plain\u{1f}-C\u{1f}ours");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn llvm_strip_failures_and_huge_elf_offsets_are_errors_not_panics() {
+        assert!(run_llvm_strip(Path::new("/nonexistent/llvm-strip"), Path::new("x.so")).is_err());
+        // ELF64 with an overflowing program-header offset: clean error.
+        let mut buf = fake_elf64(16384);
+        buf[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(check_elf_16k_alignment(&buf).is_err());
+        // Compiled-output 16K verification: pass at 16K, fail at 4K.
+        let dir = env::temp_dir().join(format!("rbuild-ndk-16k-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.so");
+        fs::write(&good, fake_elf64(16384)).unwrap();
+        assert!(verify_compiled_16k_alignment(&good, "arm64-v8a", "app").is_ok());
+        let bad = dir.join("bad.so");
+        fs::write(&bad, fake_elf64(4096)).unwrap();
+        assert!(verify_compiled_16k_alignment(&bad, "arm64-v8a", "app").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -224,26 +225,76 @@ fn run_cmd(label: &str, cmd: &mut Command) -> Result<String, String> {
     run_cmd_logged(label, cmd, None)
 }
 
+/// Per-stream cap on captured tool output; excess is counted and noted.
+const MAX_CMD_OUTPUT_BYTES: u64 = 1024 * 1024;
+
+fn read_capped_output<R: Read + Send + 'static>(
+    mut reader: R,
+) -> thread::JoinHandle<(Vec<u8>, u64)> {
+    thread::spawn(move || {
+        let mut retained: Vec<u8> = Vec::new();
+        let mut total: u64 = 0;
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n as u64;
+                    if (retained.len() as u64) < MAX_CMD_OUTPUT_BYTES {
+                        let room = (MAX_CMD_OUTPUT_BYTES as usize).saturating_sub(retained.len());
+                        retained.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        (retained, total)
+    })
+}
+
 fn run_cmd_logged(
     label: &str,
     cmd: &mut Command,
     out_dir: Option<&Path>,
 ) -> Result<String, String> {
-    let output = cmd
-        .output()
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("{label} failed to spawn {:?}: {e}", cmd.get_program()))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    if !output.status.success() {
-        let combined = format!("{stdout}{stderr}");
+    let stdout_handle = child.stdout.take().map(read_capped_output);
+    let stderr_handle = child.stderr.take().map(read_capped_output);
+    let status = child
+        .wait()
+        .map_err(|e| format!("{label} failed to wait for {:?}: {e}", cmd.get_program()))?;
+    let (stdout_bytes, stdout_total) = stdout_handle
+        .map(|h| h.join().unwrap_or_default())
+        .unwrap_or_default();
+    let (stderr_bytes, stderr_total) = stderr_handle
+        .map(|h| h.join().unwrap_or_default())
+        .unwrap_or_default();
+    let mut combined = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    if stdout_total > MAX_CMD_OUTPUT_BYTES {
+        combined.push_str(&format!(
+            "\n... ({label} stdout truncated after {MAX_CMD_OUTPUT_BYTES} of {stdout_total} bytes)\n"
+        ));
+    }
+    combined.push_str(&String::from_utf8_lossy(&stderr_bytes));
+    if stderr_total > MAX_CMD_OUTPUT_BYTES {
+        combined.push_str(&format!(
+            "\n... ({label} stderr truncated after {MAX_CMD_OUTPUT_BYTES} of {stderr_total} bytes)\n"
+        ));
+    }
+    if !status.success() {
         return Err(format_command_failure(
             label,
-            &output.status.to_string(),
+            &status.to_string(),
             &combined,
             out_dir,
         ));
     }
-    Ok(format!("{stdout}{stderr}"))
+    Ok(combined)
 }
 
 fn r8_supports_android_resources(
@@ -254,7 +305,16 @@ fn r8_supports_android_resources(
 ) -> bool {
     static MEM_CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     let cache = MEM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let cache_key = format!("{}|{build_tools_version}", d8_jar.display());
+    // Fingerprint by JAR contents (not just path+version) so a replaced or
+    // patched d8.jar at the same path cannot reuse a stale probe result.
+    let jar_fingerprint = sha256_file(d8_jar).unwrap_or_else(|_| match fs::metadata(d8_jar) {
+        Ok(m) => format!("meta-{}-{:?}", m.len(), m.modified().ok()),
+        Err(_) => "missing".to_string(),
+    });
+    let cache_key = format!(
+        "{}|{build_tools_version}|{jar_fingerprint}",
+        d8_jar.display()
+    );
     if let Ok(guard) = cache.lock() {
         if let Some(&v) = guard.get(&cache_key) {
             return v;
@@ -271,9 +331,10 @@ fn r8_supports_android_resources(
             }
         })
         .collect();
+    let jar_fp_short: String = jar_fingerprint.chars().take(16).collect();
     let disk_marker = cas_root
         .join("worker")
-        .join(format!("r8-res-probe-{safe_bt}.txt"));
+        .join(format!("r8-res-probe-{safe_bt}-{jar_fp_short}.txt"));
     if let Ok(raw) = fs::read_to_string(&disk_marker) {
         let supported = raw.trim() == "1";
         if let Ok(mut guard) = cache.lock() {
@@ -377,23 +438,75 @@ fn debug_keystore_path(project_dir: &Path) -> PathBuf {
     project_dir.join(".rbuild").join("debug.keystore")
 }
 
+fn set_owner_only_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 fn ensure_debug_keystore(toolchain: &Toolchain, project_dir: &Path) -> Result<PathBuf, String> {
     let ks = debug_keystore_path(project_dir);
     if ks.is_file() {
+        set_owner_only_permissions(&ks);
         return Ok(ks);
     }
-    if let Some(parent) = ks.parent() {
+    if let Some(parent) = ks.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
+    // Pass the (well-known debug) password via a 0600 password file instead
+    // of argv, where any local process could read it from /proc.
+    let pass_file = {
+        let stem = ks
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("debug.keystore");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        match ks.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => parent.join(format!(".{stem}.pass.{}.{nanos}", std::process::id())),
+            None => PathBuf::from(format!(".{stem}.pass.{}.{nanos}", std::process::id())),
+        }
+    };
+    let write_result = {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&pass_file)
+                .and_then(|mut f| f.write_all(b"android\n"))
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&pass_file, b"android\n")
+        }
+    };
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&pass_file);
+        return Err(format!(
+            "failed to create keystore password file {}: {e}",
+            pass_file.display()
+        ));
+    }
     let mut cmd = Command::new(&toolchain.keytool);
-    cmd.args(["-genkeypair", "-v", "-keystore"]).arg(&ks).args([
-        "-storepass",
-        "android",
-        "-alias",
-        "androiddebugkey",
-        "-keypass",
-        "android",
+    cmd.args(["-genkeypair", "-v", "-keystore"])
+        .arg(&ks)
+        .args(["-storepass:file"]);
+    cmd.arg(&pass_file)
+        .args(["-alias", "androiddebugkey", "-keypass:file"]);
+    cmd.arg(&pass_file).args([
         "-keyalg",
         "RSA",
         "-keysize",
@@ -403,7 +516,10 @@ fn ensure_debug_keystore(toolchain: &Toolchain, project_dir: &Path) -> Result<Pa
         "-dname",
         "CN=Android Debug,O=rbuild,C=US",
     ]);
-    run_cmd("keytool", &mut cmd)?;
+    let result = run_cmd("keytool", &mut cmd);
+    let _ = fs::remove_file(&pass_file);
+    result?;
+    set_owner_only_permissions(&ks);
     Ok(ks)
 }
 
@@ -1102,6 +1218,66 @@ fn assemble_separate_dex_dir(
     Ok(idx - 1)
 }
 
+/// Rejects values that are not a single safe path component (module names,
+/// variant slugs). Such values are joined onto work/output directories that
+/// are later recursively deleted, so traversal here is arbitrary deletion.
+fn validate_path_component(value: &str, what: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains('\0')
+        || value.chars().any(|c| (c as u32) < 0x20)
+    {
+        return Err(format!(
+            "invalid {what} '{value}': must be a single path component without separators"
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies `child` is exactly `parent/<one normal component>` before a
+/// recursive delete is performed on it.
+fn ensure_single_child(parent: &Path, child: &Path, what: &str) -> Result<(), String> {
+    let rel = child.strip_prefix(parent).map_err(|_| {
+        format!(
+            "{what} {} is not under {}",
+            child.display(),
+            parent.display()
+        )
+    })?;
+    let mut comps = rel.components();
+    let ok = matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
+    if !ok {
+        return Err(format!(
+            "{what} {} is not a single directory under {}",
+            child.display(),
+            parent.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects argument values that would be parsed as CLI options by external
+/// tools (signing/zipalign inputs, aliases, keystore paths).
+fn validate_cli_arg(value: &Path, what: &str) -> Result<(), String> {
+    if value.as_os_str().to_string_lossy().starts_with('-') {
+        return Err(format!(
+            "{what} '{}' starts with '-'; prefix it with './' or use an absolute path",
+            value.display()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_cli_text_arg(value: &str, what: &str) -> Result<(), String> {
+    if value.starts_with('-') {
+        return Err(format!("{what} '{value}' starts with '-'"));
+    }
+    Ok(())
+}
+
 pub fn build_workspace_target(
     ws: &WorkspaceConfig,
     project_dir: &Path,
@@ -1152,6 +1328,11 @@ fn build_workspace_target_inner(
     let by_name: HashMap<&str, &ModuleConfig> =
         ws.modules.iter().map(|m| (m.name.as_str(), m)).collect();
 
+    validate_path_component(target_name, "target module name")?;
+    for name in &order {
+        validate_path_component(name, "module name")?;
+    }
+
     let target_module = *by_name
         .get(target_name)
         .ok_or_else(|| format!("target module '{target_name}' not found"))?;
@@ -1175,6 +1356,7 @@ fn build_workspace_target_inner(
         Some(fl) => format!("{fl}-{}", variant.build_type_name),
         None => variant.build_type_name.clone(),
     };
+    validate_path_component(&variant_slug, "variant name")?;
 
     let work_label = format!(
         "{variant_slug}-{}-{}",
@@ -1188,6 +1370,7 @@ fn build_workspace_target_inner(
         None,
     )?;
     let work_root = out_dir.join("work").join(&work_label);
+    ensure_single_child(&out_dir.join("work"), &work_root, "work directory")?;
     if work_root.exists() {
         fs::remove_dir_all(&work_root)
             .map_err(|e| format!("failed to clear {}: {e}", work_root.display()))?;
@@ -1242,7 +1425,9 @@ fn build_workspace_target_inner(
             )?;
         }
         for mod_name in &order {
-            let m = *by_name.get(mod_name.as_str()).expect("in order");
+            let m = *by_name.get(mod_name.as_str()).ok_or_else(|| {
+                format!("internal error: module '{mod_name}' is in the build order but missing from the workspace")
+            })?;
             if !m.pre_build.is_empty() {
                 run_build_hooks(
                     "pre_build",
@@ -1267,10 +1452,14 @@ fn build_workspace_target_inner(
     }
 
     // Collect external Maven dependencies across all modules in the build order.
-    let ordered_modules: Vec<&ModuleConfig> = order
-        .iter()
-        .map(|name| *by_name.get(name.as_str()).expect("in order"))
-        .collect();
+    let mut ordered_modules: Vec<&ModuleConfig> = Vec::with_capacity(order.len());
+    for name in &order {
+        ordered_modules.push(
+            *by_name.get(name.as_str()).ok_or_else(|| {
+                format!("internal error: module '{name}' is in the build order but missing from the workspace")
+            })?,
+        );
+    }
     warnings.extend(check_library_compile_sdk_mismatch(
         target_module,
         &ordered_modules,
@@ -1456,7 +1645,9 @@ fn build_workspace_target_inner(
     let ext_cp: Vec<String> = dep_jars.iter().map(|p| p.display().to_string()).collect();
 
     for mod_name in &order {
-        let module = *by_name.get(mod_name.as_str()).expect("in order");
+        let module = *by_name.get(mod_name.as_str()).ok_or_else(|| {
+                format!("internal error: module '{mod_name}' is in the build order but missing from the workspace")
+            })?;
         if module.kind == ModuleKind::App {
             continue;
         }
@@ -2806,10 +2997,27 @@ fn build_workspace_target_inner(
                     opt_cmd.arg("--enable-sparse-encoding");
                 }
                 opt_cmd.arg("-o").arg(&opt_tmp).arg(&r8_shrunk_apk);
-                if run_cmd_logged("aapt2 optimize", &mut opt_cmd, Some(out_dir)).is_ok()
-                    && opt_tmp.is_file()
-                {
-                    let _ = fs::rename(&opt_tmp, &r8_shrunk_apk);
+                match run_cmd_logged("aapt2 optimize", &mut opt_cmd, Some(out_dir)) {
+                    Ok(_) if opt_tmp.is_file() => {
+                        if let Err(e) = fs::rename(&opt_tmp, &r8_shrunk_apk) {
+                            warnings.push(format!(
+                                "r8: failed to replace shrunk APK with optimized output: {e}"
+                            ));
+                            let _ = fs::remove_file(&opt_tmp);
+                        }
+                    }
+                    Ok(_) => {
+                        warnings.push(
+                            "r8: aapt2 optimize produced no output; keeping unoptimized shrunk APK"
+                                .to_string(),
+                        );
+                    }
+                    Err(e) => {
+                        warnings.push(format!(
+                            "r8: aapt2 optimize failed; keeping unoptimized shrunk APK: {e}"
+                        ));
+                        let _ = fs::remove_file(&opt_tmp);
+                    }
                 }
             } else if !opts.bundle && base_apk.is_file() {
                 let mut opt_cmd = Command::new(&toolchain.aapt2);
@@ -2821,7 +3029,8 @@ fn build_workspace_target_inner(
                     opt_cmd.arg("--enable-sparse-encoding");
                 }
                 opt_cmd.arg("-o").arg(&r8_shrunk_apk).arg(&base_apk);
-                if run_cmd_logged("aapt2 optimize", &mut opt_cmd, Some(out_dir)).is_err() {
+                if let Err(e) = run_cmd_logged("aapt2 optimize", &mut opt_cmd, Some(out_dir)) {
+                    warnings.push(format!("r8: aapt2 optimize failed: {e}"));
                     let _ = fs::remove_file(&r8_shrunk_apk);
                 }
                 warnings.push(format!(
@@ -3333,7 +3542,9 @@ fn build_workspace_target_inner(
     // Compile optional NDK C/C++ & Rust native libraries (.so) across dependency order.
     let mut native_lib_dirs: Vec<PathBuf> = Vec::new();
     for mod_name in &order {
-        let m = *by_name.get(mod_name.as_str()).expect("in order");
+        let m = *by_name.get(mod_name.as_str()).ok_or_else(|| {
+                format!("internal error: module '{mod_name}' is in the build order but missing from the workspace")
+            })?;
         let t_nat = Instant::now();
         if let Some((dir, count, hit)) = build_module_native(
             m,
@@ -3367,7 +3578,9 @@ fn build_workspace_target_inner(
         extra_map.insert(rel, rf);
     }
     for mod_name in &order {
-        let m = *by_name.get(mod_name.as_str()).expect("in order");
+        let m = *by_name.get(mod_name.as_str()).ok_or_else(|| {
+                format!("internal error: module '{mod_name}' is in the build order but missing from the workspace")
+            })?;
         collect_mapped_dir(&m.assets_dir, "assets", &mut extra_map)?;
         collect_mapped_dir(&m.jni_libs_dir, "lib", &mut extra_map)?;
     }
@@ -3376,7 +3589,9 @@ fn build_workspace_target_inner(
     }
     let mut pkg_excludes: Vec<&str> = Vec::new();
     for mod_name in &order {
-        let m = *by_name.get(mod_name.as_str()).expect("in order");
+        let m = *by_name.get(mod_name.as_str()).ok_or_else(|| {
+                format!("internal error: module '{mod_name}' is in the build order but missing from the workspace")
+            })?;
         for pat in &m.packaging_excludes {
             pkg_excludes.push(pat.as_str());
         }
@@ -3430,13 +3645,18 @@ fn build_workspace_target_inner(
             dex_files.len(),
             extra_entries.len()
         ));
+        // Assemble/sign/verify in the work dir and only rename to the final
+        // path once verified, so a signing failure never leaves a partial
+        // or unsigned artifact at the output path.
+        let unsigned_aab = app_work.join("unsigned.aab");
+        let signed_aab = app_work.join("signed.aab");
         assemble_aab(
             r8_shrunk_base.as_deref().unwrap_or(&base_apk),
             &dex_files,
             &extra_entries,
             &app_work.join("aab-stage"),
             &toolchain.jar,
-            &final_aab,
+            &unsigned_aab,
         )?;
         let dur_aab = t_aab.elapsed();
         let label_aab = format!(
@@ -3458,6 +3678,10 @@ fn build_workspace_target_inner(
             "jarsigner sign (custom ks)".to_string()
         };
         ui.start_stage(&label_sign);
+        validate_cli_arg(&resolved_signing.store_file, "keystore path")?;
+        validate_cli_text_arg(&resolved_signing.key_alias, "key alias")?;
+        validate_cli_arg(&unsigned_aab, "unsigned AAB path")?;
+        validate_cli_arg(&signed_aab, "signed AAB path")?;
         let mut cmd = Command::new(&toolchain.jarsigner);
         cmd.arg("-keystore")
             .arg(&resolved_signing.store_file)
@@ -3465,7 +3689,9 @@ fn build_workspace_target_inner(
             .arg("RBUILD_TMP_STORE_PASS")
             .arg("-keypass:env")
             .arg("RBUILD_TMP_KEY_PASS")
-            .arg(&final_aab)
+            .arg("-signedjar")
+            .arg(&signed_aab)
+            .arg(&unsigned_aab)
             .arg(&resolved_signing.key_alias)
             .env("RBUILD_TMP_STORE_PASS", &resolved_signing.store_password)
             .env("RBUILD_TMP_KEY_PASS", &resolved_signing.key_password);
@@ -3480,8 +3706,9 @@ fn build_workspace_target_inner(
 
         let t_ver = Instant::now();
         ui.start_stage("jarsigner verify");
+        validate_cli_arg(&signed_aab, "signed AAB path")?;
         let mut vcmd = Command::new(&toolchain.jarsigner);
-        vcmd.arg("-verify").arg(&final_aab);
+        vcmd.arg("-verify").arg(&signed_aab);
         let verify_output = run_cmd_logged("jarsigner verify", &mut vcmd, Some(out_dir))?;
         let dur_ver = t_ver.elapsed();
         ui.finish_stage("jarsigner verify", dur_ver, false);
@@ -3490,6 +3717,10 @@ fn build_workspace_target_inner(
             duration: dur_ver,
             cache_hit: false,
         });
+
+        // Verified: commit to the final output path.
+        fs::rename(&signed_aab, &final_aab)
+            .map_err(|e| format!("failed to finalize signed AAB {}: {e}", final_aab.display()))?;
 
         let artifact_bytes = fs::metadata(&final_aab)
             .map_err(|e| format!("failed to stat {}: {e}", final_aab.display()))?
@@ -3599,6 +3830,11 @@ fn build_workspace_target_inner(
     }
 
     let final_apk = out_dir.join(format!("{}-{variant_slug}.apk", target_module.name));
+    // Align/sign/verify in the work dir; the final path is only populated
+    // by renaming the verified signed APK, so failures never leave a
+    // partial or unsigned artifact at the output path.
+    let aligned_apk = app_work.join("aligned.apk");
+    let signed_tmp = app_work.join("signed.apk");
     {
         let t = Instant::now();
         let label = if target_module.page_align_16k {
@@ -3607,6 +3843,8 @@ fn build_workspace_target_inner(
             "zipalign".to_string()
         };
         ui.start_stage(&label);
+        validate_cli_arg(&unaligned_apk, "zipalign input path")?;
+        validate_cli_arg(&aligned_apk, "zipalign output path")?;
         let mut cmd = Command::new(&toolchain.zipalign);
         cmd.arg("-f");
         if target_module.page_align_16k {
@@ -3614,7 +3852,7 @@ fn build_workspace_target_inner(
         } else {
             cmd.arg("-p");
         }
-        cmd.arg("4").arg(&unaligned_apk).arg(&final_apk);
+        cmd.arg("4").arg(&unaligned_apk).arg(&aligned_apk);
         run_cmd_logged("zipalign", &mut cmd, Some(out_dir))?;
         let dur = t.elapsed();
         ui.finish_stage(&label, dur, false);
@@ -3628,9 +3866,12 @@ fn build_workspace_target_inner(
     {
         let t = Instant::now();
         ui.start_stage("apksigner sign");
-        let signed_tmp = app_work.join("signed.apk");
+        validate_cli_arg(&resolved_signing.store_file, "keystore path")?;
+        validate_cli_text_arg(&resolved_signing.key_alias, "key alias")?;
+        validate_cli_arg(&aligned_apk, "APK path to sign")?;
+        validate_cli_arg(&signed_tmp, "signed APK path")?;
         let warm_signed = run_warm_sign(WarmSignRequest {
-            in_apk: &final_apk,
+            in_apk: &aligned_apk,
             out_apk: &signed_tmp,
             store_file: &resolved_signing.store_file,
             store_password: &resolved_signing.store_password,
@@ -3641,10 +3882,7 @@ fn build_workspace_target_inner(
             cache_root: cas.root(),
             use_daemon: opts.use_daemon,
         })?;
-        if warm_signed {
-            fs::rename(&signed_tmp, &final_apk)
-                .map_err(|e| format!("failed to finalize signed APK: {e}"))?;
-        } else {
+        if !warm_signed {
             let mut cmd = Command::new(&toolchain.apksigner);
             cmd.arg("sign")
                 .arg("--ks")
@@ -3655,7 +3893,9 @@ fn build_workspace_target_inner(
                 .arg("env:RBUILD_TMP_KEY_PASS")
                 .arg("--ks-key-alias")
                 .arg(&resolved_signing.key_alias)
-                .arg(&final_apk)
+                .arg("--out")
+                .arg(&signed_tmp)
+                .arg(&aligned_apk)
                 .env("RBUILD_TMP_STORE_PASS", &resolved_signing.store_password)
                 .env("RBUILD_TMP_KEY_PASS", &resolved_signing.key_password);
             run_cmd_logged("apksigner sign", &mut cmd, Some(out_dir))?;
@@ -3678,7 +3918,8 @@ fn build_workspace_target_inner(
     let verify_output = {
         let t = Instant::now();
         ui.start_stage("apksigner verify");
-        let warm_out = run_warm_verify(&final_apk, toolchain, cas.root(), opts.use_daemon)?;
+        validate_cli_arg(&signed_tmp, "signed APK path")?;
+        let warm_out = run_warm_verify(&signed_tmp, toolchain, cas.root(), opts.use_daemon)?;
         let (out, warm_verified) = match warm_out {
             Some(report) => (report, true),
             None => {
@@ -3686,7 +3927,7 @@ fn build_workspace_target_inner(
                 cmd.arg("verify")
                     .arg("--verbose")
                     .arg("--print-certs")
-                    .arg(&final_apk);
+                    .arg(&signed_tmp);
                 (
                     run_cmd_logged("apksigner verify", &mut cmd, Some(out_dir))?,
                     false,
@@ -3707,6 +3948,10 @@ fn build_workspace_target_inner(
         });
         out
     };
+
+    // Verified: commit to the final output path.
+    fs::rename(&signed_tmp, &final_apk)
+        .map_err(|e| format!("failed to finalize signed APK {}: {e}", final_apk.display()))?;
 
     let artifact_bytes = fs::metadata(&final_apk)
         .map_err(|e| format!("failed to stat {}: {e}", final_apk.display()))?
@@ -3948,6 +4193,27 @@ mod tests {
         assert!(!out_dir.exists());
         assert_eq!(debug_keystore_path(&base), ks);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_components_and_cli_args_reject_traversal_and_dash_values() {
+        assert!(validate_path_component("app", "module name").is_ok());
+        assert!(validate_path_component("free-debug", "variant name").is_ok());
+        for bad in ["", ".", "..", "../evil", "a/b", "a\\b", "/abs", "a\0b"] {
+            assert!(
+                validate_path_component(bad, "module name").is_err(),
+                "expected rejection of {bad:?}"
+            );
+        }
+        let work = Path::new("/tmp/out/work");
+        assert!(ensure_single_child(work, &work.join("debug-apk-d8"), "work directory").is_ok());
+        assert!(ensure_single_child(work, &work.join("../evil"), "work directory").is_err());
+        assert!(ensure_single_child(work, &work.join("a/b"), "work directory").is_err());
+        assert!(ensure_single_child(work, Path::new("/etc"), "work directory").is_err());
+        assert!(validate_cli_arg(Path::new("out/app.apk"), "path").is_ok());
+        assert!(validate_cli_arg(Path::new("-evil.apk"), "path").is_err());
+        assert!(validate_cli_text_arg("androiddebugkey", "alias").is_ok());
+        assert!(validate_cli_text_arg("-alias", "alias").is_err());
     }
 
     #[test]

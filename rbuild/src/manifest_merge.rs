@@ -42,8 +42,50 @@ pub fn merge_manifests_with_variant(
         std::collections::HashMap::new();
     let mut seen_manifest: HashSet<(String, String)> = HashSet::new();
     let mut seen_app: HashSet<(String, String)> = HashSet::new();
+    let mut seen_queries: HashSet<String> = HashSet::new();
 
     record_existing_keys(&app_xml, &mut seen_manifest, &mut seen_app);
+    for elem in extract_top_level_elements(&app_xml, "manifest") {
+        if elem.tag == "queries" {
+            seen_queries.insert(normalize_xml_ws(&elem.raw));
+        }
+    }
+
+    // Providers already declared in the app manifest: their <meta-data>
+    // children from AARs must merge into them (exact-name dedup), not be
+    // dropped just because the provider is not (yet) in app_extras.
+    struct AppProviderInfo {
+        resolved_name: String,
+        child_names: HashSet<String>,
+        span_start: usize,
+        span_end: usize,
+    }
+    let app_pkg = extract_package_attr(&app_xml).unwrap_or_else(|| app_package.to_string());
+    let mut app_providers: Vec<AppProviderInfo> = Vec::new();
+    let mut app_provider_by_name: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    if let Some(app_inner) = extract_inner_xml(&app_xml, "application") {
+        let inner_offset = app_inner.as_ptr() as usize - app_xml.as_ptr() as usize;
+        for elem in extract_direct_elements(app_inner) {
+            if elem.tag != "provider" {
+                continue;
+            }
+            let raw_name = extract_attr(&elem.raw, "android:name").unwrap_or_default();
+            let resolved_name = resolve_class_name(&app_pkg, &raw_name);
+            if resolved_name.is_empty() {
+                continue;
+            }
+            app_provider_by_name.insert(resolved_name.clone(), app_providers.len());
+            app_providers.push(AppProviderInfo {
+                resolved_name,
+                child_names: provider_child_names(&elem.raw),
+                span_start: inner_offset + elem.start,
+                span_end: inner_offset + elem.end,
+            });
+        }
+    }
+    let mut pending_app_provider_children: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
 
     for (aar_pkg, path) in aar_manifests {
         if !path.is_file() {
@@ -55,8 +97,11 @@ pub fn merge_manifests_with_variant(
 
         for elem in extract_top_level_elements(&xml, "manifest") {
             let tag = &elem.tag;
-            let cleaned =
-                strip_tools_attrs(&apply_placeholders(&elem.raw, application_id, placeholders));
+            let applied = apply_placeholders(&elem.raw, application_id, placeholders);
+            if element_is_tools_remove(&applied) {
+                continue;
+            }
+            let cleaned = strip_tools_attrs(&remove_tools_remove_elements(&applied));
             if matches!(
                 tag.as_str(),
                 "uses-permission" | "uses-permission-sdk-23" | "uses-feature" | "permission"
@@ -66,7 +111,7 @@ pub fn merge_manifests_with_variant(
                 if seen_manifest.insert(key) {
                     manifest_extras.push(cleaned);
                 }
-            } else if tag == "queries" {
+            } else if tag == "queries" && seen_queries.insert(normalize_xml_ws(&cleaned)) {
                 manifest_extras.push(cleaned);
             }
         }
@@ -88,39 +133,74 @@ pub fn merge_manifests_with_variant(
                 let raw_name = extract_attr(&elem.raw, "android:name").unwrap_or_default();
                 let resolved_name = resolve_class_name(&pkg, &raw_name);
                 let mut fixed = if raw_name != resolved_name && !raw_name.is_empty() {
-                    elem.raw.replace(
-                        &format!("android:name=\"{raw_name}\""),
-                        &format!("android:name=\"{resolved_name}\""),
-                    )
+                    elem.raw
+                        .replace(
+                            &format!("android:name=\"{raw_name}\""),
+                            &format!("android:name=\"{resolved_name}\""),
+                        )
+                        .replace(
+                            &format!("android:name='{raw_name}'"),
+                            &format!("android:name='{resolved_name}'"),
+                        )
                 } else {
                     elem.raw
                 };
-                fixed =
-                    strip_tools_attrs(&apply_placeholders(&fixed, application_id, placeholders));
+                let applied = apply_placeholders(&fixed, application_id, placeholders);
+                if element_is_tools_remove(&applied) {
+                    continue;
+                }
+                fixed = strip_tools_attrs(&remove_tools_remove_elements(&applied));
 
-                // Merge nested <meta-data> inside shared <provider> (e.g. androidx.startup.InitializationProvider).
+                // Merge nested <meta-data> inside shared <provider> (e.g. androidx.startup.InitializationProvider),
+                // whether the first declaration came from another AAR or from the app manifest itself.
                 if elem.tag == "provider" && !resolved_name.is_empty() {
-                    if let Some(&existing_i) = provider_idx_by_name.get(&resolved_name) {
-                        if let Some(inner) = extract_inner_xml(&fixed, "provider") {
-                            for child in extract_direct_elements(inner) {
-                                if child.tag == "meta-data" {
-                                    let child_name = extract_attr(&child.raw, "android:name")
-                                        .unwrap_or_default();
-                                    let existing_provider = &mut app_extras[existing_i];
-                                    if !child_name.is_empty()
-                                        && !existing_provider.contains(&child_name)
-                                    {
-                                        if let Some(close_pos) =
-                                            existing_provider.rfind("</provider>")
-                                        {
-                                            existing_provider.insert_str(
-                                                close_pos,
-                                                &format!("    {}\n        ", child.raw.trim()),
-                                            );
-                                        }
-                                    }
-                                }
+                    let mut new_children: Vec<String> = Vec::new();
+                    if let Some(inner) = extract_inner_xml(&fixed, "provider") {
+                        for child in extract_direct_elements(inner) {
+                            if child.tag != "meta-data" || element_is_tools_remove(&child.raw) {
+                                continue;
                             }
+                            let child_name =
+                                extract_attr(&child.raw, "android:name").unwrap_or_default();
+                            if child_name.is_empty() {
+                                continue;
+                            }
+                            let already = match provider_idx_by_name.get(&resolved_name) {
+                                Some(&existing_i) => provider_child_names(&app_extras[existing_i])
+                                    .contains(&child_name),
+                                None => match app_provider_by_name.get(&resolved_name) {
+                                    Some(&info_i) => {
+                                        app_providers[info_i].child_names.contains(&child_name)
+                                    }
+                                    None => false,
+                                },
+                            };
+                            let dup_pending = new_children.iter().any(|raw| {
+                                extract_attr(raw, "android:name").as_deref()
+                                    == Some(child_name.as_str())
+                            });
+                            if !already && !dup_pending {
+                                new_children.push(child.raw.trim().to_string());
+                            }
+                        }
+                    }
+                    if let Some(&existing_i) = provider_idx_by_name.get(&resolved_name) {
+                        if !new_children.is_empty() {
+                            append_children_to_provider(&mut app_extras[existing_i], &new_children);
+                        }
+                        continue;
+                    }
+                    if let Some(&info_i) = app_provider_by_name.get(&resolved_name) {
+                        for child_raw in &new_children {
+                            if let Some(n) = extract_attr(child_raw, "android:name") {
+                                app_providers[info_i].child_names.insert(n);
+                            }
+                        }
+                        if !new_children.is_empty() {
+                            pending_app_provider_children
+                                .entry(resolved_name.clone())
+                                .or_default()
+                                .extend(new_children);
                         }
                         continue;
                     }
@@ -137,13 +217,38 @@ pub fn merge_manifests_with_variant(
         }
     }
 
-    let mut merged = apply_placeholders(&app_xml, application_id, placeholders);
+    // Splice collected <meta-data> children into providers declared in the
+    // app manifest itself (spans are into the original app_xml, so apply
+    // replacements from the end of the document backwards).
+    let mut app_xml_owned = app_xml.clone();
+    if !pending_app_provider_children.is_empty() {
+        let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+        for info in &app_providers {
+            if let Some(children) = pending_app_provider_children.get(&info.resolved_name) {
+                if children.is_empty() {
+                    continue;
+                }
+                let mut new_raw = app_xml[info.span_start..info.span_end].to_string();
+                append_children_to_provider(&mut new_raw, children);
+                replacements.push((info.span_start, info.span_end, new_raw));
+            }
+        }
+        replacements.sort_by_key(|r| std::cmp::Reverse(r.0));
+        for (start, end, new_raw) in replacements {
+            app_xml_owned.replace_range(start..end, &new_raw);
+        }
+    }
+
+    let mut merged = apply_placeholders(&app_xml_owned, application_id, placeholders);
     // AGP 8+/9+ apps declare `namespace` in Gradle and omit `package` on <manifest>;
     // aapt2 link requires `package="..."` on the merged manifest.
     if extract_package_attr(&merged).is_none() && !app_package.is_empty() {
-        if let Some(pos) = merged.find("<manifest") {
+        if let Some(pos) = find_open_tag_outside_comments(&merged, "<manifest") {
             let insert_at = pos + "<manifest".len();
-            merged.insert_str(insert_at, &format!(" package=\"{app_package}\""));
+            merged.insert_str(
+                insert_at,
+                &format!(" package=\"{}\"", xml_escape(app_package)),
+            );
         }
     }
     // When --rename-manifest-package will change `package`, expand leading-dot component names first.
@@ -156,9 +261,9 @@ pub fn merge_manifests_with_variant(
             "\n    <!-- Merged from AAR dependencies -->\n{}\n",
             indent_block(&manifest_extras, "    ")
         );
-        if let Some(pos) = merged.find("<application") {
+        if let Some(pos) = find_open_tag_outside_comments(&merged, "<application") {
             merged.insert_str(pos, &block);
-        } else if let Some(pos) = merged.rfind("</manifest>") {
+        } else if let Some(pos) = rfind_close_tag_outside_comments(&merged, "manifest") {
             merged.insert_str(pos, &block);
         }
     }
@@ -168,12 +273,28 @@ pub fn merge_manifests_with_variant(
             "\n        <!-- Merged from AAR dependencies -->\n{}\n    ",
             indent_block(&app_extras, "        ")
         );
-        if let Some(pos) = merged.rfind("</application>") {
+        if let Some(pos) = rfind_close_tag_outside_comments(&merged, "application") {
             merged.insert_str(pos, &block);
+        } else if let Some(pos) = find_open_tag_outside_comments(&merged, "<application") {
+            // Self-closing <application ... />: convert to open/close so the
+            // merged components are not silently dropped.
+            if let Some(tag_end) = tag_end_at(&merged, pos) {
+                let open = &merged[pos..tag_end];
+                if open.trim_end().ends_with("/>") {
+                    let slash_pos = pos + open.trim_end().len() - 2;
+                    let mut rebuilt = String::with_capacity(merged.len() + block.len() + 16);
+                    rebuilt.push_str(&merged[..slash_pos]);
+                    rebuilt.push('>');
+                    rebuilt.push_str(&block);
+                    rebuilt.push_str("</application>");
+                    rebuilt.push_str(&merged[tag_end..]);
+                    merged = rebuilt;
+                }
+            }
         }
     }
 
-    if let Some(parent) = out_path.parent() {
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
@@ -186,30 +307,215 @@ pub fn merge_manifests_with_variant(
     Ok(())
 }
 
+/// Escapes a value substituted into XML markup (attribute or text content)
+/// so placeholder values cannot inject elements or break out of attributes.
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn normalize_xml_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn apply_placeholders(
     xml: &str,
     application_id: &str,
     placeholders: &[(String, String)],
 ) -> String {
-    let mut out = xml.replace("${applicationId}", application_id);
+    let mut out = xml.replace("${applicationId}", &xml_escape(application_id));
     for (k, v) in placeholders {
         let token = format!("${{{k}}}");
-        out = out.replace(&token, v);
+        out = out.replace(&token, &xml_escape(v));
     }
     out
 }
 
-fn expand_relative_android_names(xml: &str, pkg: &str) -> String {
-    let mut out = String::with_capacity(xml.len() + 64);
-    let mut rest = xml;
-    while let Some(pos) = rest.find("android:name=\"") {
-        out.push_str(&rest[..pos + "android:name=\"".len()]);
-        rest = &rest[pos + "android:name=\"".len()..];
-        if rest.starts_with('.') {
-            out.push_str(pkg);
+/// Returns the byte index of the `>` ending the tag that starts at `start`
+/// (which must point at `<`), honoring quoted attribute values.
+fn tag_end_at(xml: &str, start: usize) -> Option<usize> {
+    let rel = find_tag_close(&xml[start + 1..])?;
+    Some(start + 1 + rel + 1)
+}
+
+/// Opening-tag slice of a raw element (`<name ...>` or `<name ... />`).
+fn opening_tag_slice(raw: &str) -> &str {
+    match tag_end_at(raw, 0) {
+        Some(end) => &raw[..end],
+        None => raw,
+    }
+}
+
+/// True when the element's opening tag carries `tools:node="remove"`.
+fn element_is_tools_remove(raw: &str) -> bool {
+    extract_attr(opening_tag_slice(raw), "tools:node").as_deref() == Some("remove")
+}
+
+/// Removes nested child elements marked `tools:node="remove"` from an
+/// element's raw XML. The root element itself is handled by callers via
+/// `element_is_tools_remove` (they skip it entirely). Returns the input
+/// unchanged when nothing is removed.
+fn remove_tools_remove_elements(raw: &str) -> String {
+    let Some(tag_name) = raw
+        .strip_prefix('<')
+        .and_then(|s| {
+            s.split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                .next()
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+    else {
+        return raw.to_string();
+    };
+    let Some(inner) = extract_inner_xml(raw, &tag_name) else {
+        return raw.to_string();
+    };
+    let children = extract_direct_elements(inner);
+    let mut kept: Vec<String> = Vec::with_capacity(children.len());
+    let mut changed = false;
+    for child in &children {
+        if element_is_tools_remove(&child.raw) {
+            changed = true;
+            continue;
+        }
+        let processed = remove_tools_remove_elements(&child.raw);
+        if processed != child.raw {
+            changed = true;
+        }
+        kept.push(processed);
+    }
+    if !changed {
+        return raw.to_string();
+    }
+    let open_end = tag_end_at(raw, 0).unwrap_or(raw.len());
+    let close_pat = format!("</{tag_name}>");
+    let close_start = raw.rfind(&close_pat).unwrap_or(raw.len());
+    let mut out = String::with_capacity(raw.len());
+    out.push_str(&raw[..open_end]);
+    for child in &kept {
+        out.push_str(child);
+    }
+    out.push_str(&raw[close_start.min(raw.len())..]);
+    out
+}
+
+/// Exact `android:name` values of the direct children of a `<provider>`
+/// element (used for duplicate-safe meta-data merging, unlike substring
+/// `contains` checks which false-positive on prefixes).
+fn provider_child_names(provider_raw: &str) -> HashSet<String> {
+    let mut names = HashSet::new();
+    if let Some(inner) = extract_inner_xml(provider_raw, "provider") {
+        for child in extract_direct_elements(inner) {
+            if let Some(name) = extract_attr(&child.raw, "android:name") {
+                names.insert(name);
+            }
         }
     }
-    out.push_str(rest);
+    names
+}
+
+/// Appends child elements to a `<provider>` raw string, converting a
+/// self-closing `<provider ... />` into an open/close pair when needed.
+fn append_children_to_provider(provider_raw: &mut String, children: &[String]) {
+    if children.is_empty() {
+        return;
+    }
+    let trimmed_end = provider_raw.trim_end().len();
+    if provider_raw[..trimmed_end].ends_with("/>") {
+        provider_raw.truncate(trimmed_end - 2);
+        provider_raw.push_str(">\n");
+        for child in children {
+            provider_raw.push_str(&format!("        {}\n", child.trim()));
+        }
+        provider_raw.push_str("    </provider>");
+        return;
+    }
+    if let Some(close_pos) = rfind_close_tag_outside_comments(provider_raw, "provider") {
+        let insertion: String = children
+            .iter()
+            .map(|c| format!("        {}\n", c.trim()))
+            .collect();
+        provider_raw.insert_str(close_pos, &insertion);
+    }
+}
+
+/// Expands leading-dot `android:name` values only on component tags
+/// (activity/activity-alias/service/receiver/provider), whose names are
+/// class names relative to the package. Other tags' `android:name` values
+/// (e.g. `<action>`, `<meta-data>` keys) are not class names and stay put.
+fn expand_relative_android_names(xml: &str, pkg: &str) -> String {
+    const COMPONENT_TAGS: &[&str] = &[
+        "activity",
+        "activity-alias",
+        "service",
+        "receiver",
+        "provider",
+    ];
+    let escaped_pkg = xml_escape(pkg);
+    let mut out = String::with_capacity(xml.len() + 64);
+    let mut i = 0usize;
+    while i < xml.len() {
+        let Some(rel) = xml[i..].find('<') else {
+            out.push_str(&xml[i..]);
+            break;
+        };
+        let lt = i + rel;
+        out.push_str(&xml[i..lt]);
+        if xml[lt..].starts_with("<!--") {
+            match xml[lt + 4..].find("-->") {
+                Some(end) => {
+                    let stop = lt + 4 + end + 3;
+                    out.push_str(&xml[lt..stop]);
+                    i = stop;
+                }
+                None => {
+                    out.push_str(&xml[lt..]);
+                    break;
+                }
+            }
+            continue;
+        }
+        let Some(tag_end) = tag_end_at(xml, lt) else {
+            out.push_str(&xml[lt..]);
+            break;
+        };
+        let tag_slice = &xml[lt..tag_end];
+        let tag_name = tag_slice[1..]
+            .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .next()
+            .unwrap_or("");
+        if COMPONENT_TAGS.contains(&tag_name) {
+            // Insert the package right after the opening quote of a
+            // leading-dot android:name value within this opening tag.
+            let mut rewritten: Option<String> = None;
+            for quote in ['"', '\''] {
+                let pat = format!("android:name={quote}.");
+                if let Some(pos) = tag_slice.find(&pat) {
+                    let value_start = pos + pat.len() - 1; // index of '.'
+                    let mut s = String::with_capacity(tag_slice.len() + escaped_pkg.len());
+                    s.push_str(&tag_slice[..value_start]);
+                    s.push_str(&escaped_pkg);
+                    s.push_str(&tag_slice[value_start..]);
+                    rewritten = Some(s);
+                    break;
+                }
+            }
+            out.push_str(rewritten.as_deref().unwrap_or(tag_slice));
+        } else {
+            out.push_str(tag_slice);
+        }
+        i = tag_end;
+    }
     out
 }
 
@@ -246,10 +552,62 @@ fn strip_tools_attrs(xml: &str) -> String {
     out
 }
 
+/// Finds `<tag` (followed by whitespace, `>`, or `/`) outside of XML
+/// comments and returns its byte index.
+fn find_open_tag_outside_comments(xml: &str, needle: &str) -> Option<usize> {
+    let mut i = 0usize;
+    while i < xml.len() {
+        let rel = xml[i..].find('<')?;
+        let lt = i + rel;
+        if xml[lt..].starts_with("<!--") {
+            let end = xml[lt + 4..].find("-->")?;
+            i = lt + 4 + end + 3;
+            continue;
+        }
+        if xml[lt..].starts_with(needle) {
+            let after = xml.as_bytes().get(lt + needle.len()).copied();
+            if matches!(after, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
+                return Some(lt);
+            }
+        }
+        i = lt + 1;
+    }
+    None
+}
+
+/// Finds the last `</tag>` outside of XML comments and returns its start.
+fn rfind_close_tag_outside_comments(xml: &str, tag: &str) -> Option<usize> {
+    let close_pat = format!("</{tag}>");
+    let mut found = None;
+    let mut i = 0usize;
+    while i < xml.len() {
+        let Some(rel) = xml[i..].find('<') else {
+            break;
+        };
+        let lt = i + rel;
+        if xml[lt..].starts_with("<!--") {
+            match xml[lt + 4..].find("-->") {
+                Some(end) => {
+                    i = lt + 4 + end + 3;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        if xml[lt..].starts_with(&close_pat) {
+            found = Some(lt);
+            i = lt + close_pat.len();
+            continue;
+        }
+        i = lt + 1;
+    }
+    found
+}
+
 pub fn extract_package_attr(xml: &str) -> Option<String> {
-    let start = xml.find("<manifest")?;
-    let end = xml[start..].find('>')?;
-    extract_attr(&xml[start..start + end + 1], "package")
+    let start = find_open_tag_outside_comments(xml, "<manifest")?;
+    let end = tag_end_at(xml, start)?;
+    extract_attr(&xml[start..end], "package")
 }
 
 fn resolve_class_name(pkg: &str, name: &str) -> String {
@@ -295,6 +653,9 @@ fn record_existing_keys(
 struct XmlElement {
     tag: String,
     raw: String,
+    /// Byte span of `raw` within the string passed to `extract_direct_elements`.
+    start: usize,
+    end: usize,
 }
 
 fn extract_top_level_elements(xml: &str, parent_tag: &str) -> Vec<XmlElement> {
@@ -305,25 +666,18 @@ fn extract_top_level_elements(xml: &str, parent_tag: &str) -> Vec<XmlElement> {
 
 fn extract_inner_xml<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     let open_pat = format!("<{tag}");
-    let mut search = 0;
-    while let Some(rel) = xml[search..].find(&open_pat) {
-        let start = search + rel;
-        let after = xml.as_bytes().get(start + open_pat.len()).copied();
-        if !matches!(after, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
-            search = start + open_pat.len();
-            continue;
-        }
-        let open_end_rel = xml[start..].find('>')?;
-        let open_tag = &xml[start..start + open_end_rel + 1];
-        if open_tag.ends_with("/>") {
-            return None;
-        }
-        let content_start = start + open_end_rel + 1;
-        let close_pat = format!("</{tag}>");
-        let close_rel = xml[content_start..].rfind(&close_pat)?;
-        return Some(&xml[content_start..content_start + close_rel]);
+    let start = find_open_tag_outside_comments(xml, &open_pat)?;
+    // Quote-aware tag end: a `>` inside an attribute value must not
+    // terminate the opening tag early.
+    let open_end = tag_end_at(xml, start)?;
+    let open_tag = &xml[start..open_end];
+    if open_tag.trim_end().ends_with("/>") {
+        return None;
     }
-    None
+    let content_start = open_end;
+    let close_start = rfind_close_tag_outside_comments(&xml[content_start..], tag)
+        .map(|rel| content_start + rel)?;
+    Some(&xml[content_start..close_start])
 }
 
 fn extract_direct_elements(xml: &str) -> Vec<XmlElement> {
@@ -367,6 +721,8 @@ fn extract_direct_elements(xml: &str) -> Vec<XmlElement> {
             out.push(XmlElement {
                 tag: name,
                 raw: open_slice.to_string(),
+                start,
+                end: tag_end,
             });
             i = tag_end;
             continue;
@@ -415,6 +771,8 @@ fn extract_direct_elements(xml: &str) -> Vec<XmlElement> {
         out.push(XmlElement {
             tag: name,
             raw: xml[start..elem_end].to_string(),
+            start,
+            end: elem_end,
         });
         i = elem_end;
     }
@@ -435,17 +793,33 @@ fn find_tag_close(s: &str) -> Option<usize> {
     None
 }
 
+/// Extracts an attribute value, requiring a whitespace delimiter before the
+/// name (so `my_android:name=` never matches `android:name`), optional
+/// spacing around `=`, and single or double quotes.
 fn extract_attr(tag: &str, attr: &str) -> Option<String> {
-    let pat = format!("{attr}=");
-    let pos = tag.find(&pat)?;
-    let after = &tag[pos + pat.len()..];
-    let q = after.as_bytes().first().copied()?;
-    if q != b'"' && q != b'\'' {
-        return None;
+    let bytes = tag.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = tag[search_from..].find(attr) {
+        let idx = search_from + rel;
+        search_from = idx + attr.len();
+        if idx == 0 || !bytes[idx - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let rest = tag[idx + attr.len()..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let mut chars = rest.chars();
+        let Some(quote) = chars.next().filter(|c| *c == '"' || *c == '\'') else {
+            continue;
+        };
+        let skipped = tag[idx + attr.len()..].len() - rest.len();
+        let value_start = idx + attr.len() + skipped + 1;
+        let end_rel = tag[value_start..].find(quote)?;
+        return Some(tag[value_start..value_start + end_rel].to_string());
     }
-    let rest = &after[1..];
-    let end = rest.find(q as char)?;
-    Some(rest[..end].to_string())
+    None
 }
 
 #[cfg(test)]
@@ -529,5 +903,178 @@ mod tests {
         assert!(merged.contains("android:name=\"dev.test.app.MainActivity\""));
         assert!(merged.contains("dev.test.app.pro.prov"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_manifest_case(tag: &str, app: &str, aars: &[(&str, &str)]) -> String {
+        let dir = std::env::temp_dir().join(format!("rbuild_test_merge_{tag}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let app_mf = dir.join("app.xml");
+        fs::write(&app_mf, app).unwrap();
+        let mut paths: Vec<(String, std::path::PathBuf)> = Vec::new();
+        for (idx, (pkg, xml)) in aars.iter().enumerate() {
+            let p = dir.join(format!("aar{idx}.xml"));
+            fs::write(&p, xml).unwrap();
+            paths.push((pkg.to_string(), p));
+        }
+        let refs: Vec<(String, &Path)> = paths
+            .iter()
+            .map(|(p, path)| (p.clone(), path.as_path()))
+            .collect();
+        let out_mf = dir.join("merged.xml");
+        merge_manifests(&app_mf, "dev.test.app", &refs, &out_mf).expect("merge");
+        let merged = fs::read_to_string(&out_mf).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        merged
+    }
+
+    #[test]
+    fn placeholder_values_are_xml_escaped() {
+        let out = apply_placeholders(
+            r#"<x android:label="${appLabel}"/>"#,
+            "id&<>\"'",
+            &[("appLabel".to_string(), "A&B <C> \"D\" 'E'".to_string())],
+        );
+        assert_eq!(
+            out,
+            r#"<x android:label="A&amp;B &lt;C&gt; &quot;D&quot; &apos;E&apos;"/>"#
+        );
+        let _ = xml_escape("a&b");
+    }
+
+    #[test]
+    fn provider_meta_data_merge_is_exact_and_handles_self_closing() {
+        let app = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.test.app">
+    <application android:label="App" />
+</manifest>"#;
+        let aar1 = r#"<manifest package="androidx.startup"><application>
+        <provider android:name="androidx.startup.InitializationProvider" android:authorities="x" />
+    </application></manifest>"#;
+        let aar2 = r#"<manifest package="androidx.startup"><application>
+        <provider android:name="androidx.startup.InitializationProvider" android:authorities="x">
+            <meta-data android:name="com.foo.Init" android:value="1" />
+            <meta-data android:name="com.foo.InitHelper" android:value="2" />
+        </provider>
+    </application></manifest>"#;
+        let aar3 = r#"<manifest package="androidx.startup"><application>
+        <provider android:name="androidx.startup.InitializationProvider" android:authorities="x">
+            <meta-data android:name="com.foo.Init" android:value="dup" />
+        </provider>
+    </application></manifest>"#;
+        let merged = write_manifest_case(
+            "provmerge",
+            app,
+            &[
+                ("androidx.startup", aar1),
+                ("androidx.startup", aar2),
+                ("androidx.startup", aar3),
+            ],
+        );
+        // Exactly one provider element, no longer self-closing, with both
+        // distinct children and without the duplicate.
+        assert_eq!(
+            merged.matches("InitializationProvider").count(),
+            1,
+            "{merged}"
+        );
+        assert!(merged.contains("com.foo.Init\""), "{merged}");
+        assert!(merged.contains("com.foo.InitHelper"), "{merged}");
+        assert_eq!(merged.matches("com.foo.Init\"").count(), 1, "{merged}");
+        assert!(!merged.contains("<provider\n            android:name=\"androidx.startup.InitializationProvider\" android:authorities=\"x\" />"), "{merged}");
+    }
+
+    #[test]
+    fn provider_children_merge_into_app_manifest_provider() {
+        let app = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.test.app">
+    <application android:label="App">
+        <provider android:name="androidx.startup.InitializationProvider" android:authorities="${applicationId}.init" />
+    </application>
+</manifest>"#;
+        let aar = r#"<manifest package="androidx.startup"><application>
+        <provider android:name="androidx.startup.InitializationProvider" android:authorities="x">
+            <meta-data android:name="com.foo.Init" android:value="1" />
+        </provider>
+    </application></manifest>"#;
+        let merged = write_manifest_case("provapp", app, &[("androidx.startup", aar)]);
+        assert_eq!(
+            merged.matches("InitializationProvider").count(),
+            1,
+            "{merged}"
+        );
+        assert!(merged.contains("com.foo.Init"), "{merged}");
+        assert!(merged.contains("dev.test.app.init"), "{merged}");
+    }
+
+    #[test]
+    fn tools_node_remove_drops_elements_and_queries_dedup() {
+        let app = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.test.app">
+    <application android:label="App" />
+</manifest>"#;
+        let aar1 = r#"<manifest package="com.aar"><queries><package android:name="com.target" /></queries><application>
+        <activity android:name="com.aar.KeepActivity" xmlns:tools="http://schemas.android.com/tools">
+            <meta-data android:name="keep.me" android:value="1" />
+            <meta-data android:name="drop.me" android:value="2" tools:node="remove" />
+        </activity>
+        <activity android:name="com.aar.DropActivity" xmlns:tools="http://schemas.android.com/tools" tools:node="remove" />
+    </application></manifest>"#;
+        let aar2 = r#"<manifest package="com.aar"><queries><package android:name="com.target" /></queries><application>
+    </application></manifest>"#;
+        let merged =
+            write_manifest_case("toolsremove", app, &[("com.aar", aar1), ("com.aar", aar2)]);
+        assert!(merged.contains("KeepActivity"), "{merged}");
+        assert!(merged.contains("keep.me"), "{merged}");
+        assert!(!merged.contains("DropActivity"), "{merged}");
+        assert!(!merged.contains("drop.me"), "{merged}");
+        assert_eq!(merged.matches("<queries>").count(), 1, "{merged}");
+    }
+
+    #[test]
+    fn comment_blind_matching_and_relative_expansion_scope() {
+        // extract_attr must not match the `android:name` suffix of
+        // `my_android:name`, and package extraction must skip `>` inside
+        // quoted attribute values.
+        assert_eq!(
+            extract_attr(
+                r#"<x my_android:name="bad" android:name="good"/>"#,
+                "android:name"
+            )
+            .as_deref(),
+            Some("good")
+        );
+        assert_eq!(
+            extract_package_attr(r#"<manifest android:label="a>b" package="dev.x"/>"#).as_deref(),
+            Some("dev.x")
+        );
+        // A commented-out <application> must not be chosen as the insert point.
+        let merged = write_manifest_case(
+            "commentapp",
+            r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.test.app">
+    <!-- <application android:label="fake"> -->
+    <application android:label="App" />
+</manifest>"#,
+            &[(
+                "com.aar",
+                r#"<manifest package="com.aar"><uses-permission android:name="android.permission.INTERNET"/></manifest>"#,
+            )],
+        );
+        assert!(merged.contains("android.permission.INTERNET"), "{merged}");
+        let fake_pos = merged.find("<!-- <application").unwrap();
+        let perm_pos = merged.find("android.permission.INTERNET").unwrap();
+        assert!(perm_pos > fake_pos, "{merged}");
+        // Relative expansion applies only to component tags.
+        let expanded = expand_relative_android_names(
+            r#"<manifest><application><activity android:name=".Main"><intent-filter><action android:name=".Act"/></intent-filter><meta-data android:name=".key"/></activity><provider android:name=".P"/></application></manifest>"#,
+            "dev.test.app",
+        );
+        assert!(
+            expanded.contains("android:name=\"dev.test.app.Main\""),
+            "{expanded}"
+        );
+        assert!(expanded.contains("android:name=\".Act\""), "{expanded}");
+        assert!(expanded.contains("android:name=\".key\""), "{expanded}");
+        assert!(
+            expanded.contains("android:name=\"dev.test.app.P\""),
+            "{expanded}"
+        );
     }
 }

@@ -5,6 +5,7 @@ Pure-Rust, zero-dependency Android & Wear OS build tool (replaces Gradle/AGP on 
 ## Termux Setup (One-Liner)
 
 ```bash
+pkg install -y git
 git clone https://github.com/Aeroflash-r1/Rbuilt-tools.git && cd Rbuilt-tools/rbuild && ./scripts/install-termux.sh
 ```
 

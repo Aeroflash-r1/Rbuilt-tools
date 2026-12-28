@@ -1,5 +1,8 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # One-step Termux (ARM64) setup & installer for rbuild
+# Polyglot header: Termux has no /usr/bin/env, so start via /bin/sh and
+# re-exec under bash (guarded so bash itself does not loop).
+[ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -euo pipefail
 
 PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
@@ -79,6 +82,13 @@ fi
 if [[ -n "$SDK_FOUND" ]]; then
   export ANDROID_SDK_ROOT="$SDK_FOUND"
   echo "==> Using ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+  # Persist for future shells (rbuild requires ANDROID_SDK_ROOT at runtime,
+  # and this script's export cannot reach the caller's shell).
+  BASHRC="${HOME:-}/.bashrc"
+  if [[ -n "${HOME:-}" ]] && ! grep -qsF "export ANDROID_SDK_ROOT=\"$SDK_FOUND\"" "$BASHRC" 2>/dev/null; then
+    printf '\nexport ANDROID_SDK_ROOT="%s"\n' "$SDK_FOUND" >> "$BASHRC" || true
+    echo "==> Saved ANDROID_SDK_ROOT to $BASHRC (run: source ~/.bashrc)"
+  fi
   "$DEST" doctor || true
 else
   echo ""

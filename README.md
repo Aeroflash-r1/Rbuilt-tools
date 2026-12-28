@@ -12,6 +12,7 @@ Pure-Rust Android & Wear OS build system for Linux and Termux ARM64 — build AP
 ## Install (Termux)
 
 ```bash
+pkg install -y git
 git clone https://github.com/Aeroflash-r1/Rbuilt-tools.git
 cd Rbuilt-tools/rbuild
 ./scripts/install-termux.sh

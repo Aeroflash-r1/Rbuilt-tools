@@ -476,7 +476,7 @@ pub fn ensure_ksp_daemon_running(
     let cp = format!("{}:{}", runtime_cp.join(":"), runner_dir.display());
     let mut cmd = Command::new(&toolchain.java);
     cmd.arg("-XX:TieredStopAtLevel=1");
-    cmd.arg(jvm_heap_arg_for(JvmHeapProfile::Kotlinc));
+    cmd.arg(jvm_heap_arg_for(JvmHeapProfile::Ksp));
     for flag in jvm_gc_args() {
         cmd.arg(flag);
     }
@@ -764,7 +764,7 @@ pub fn run_ksp2(req: KspRequest<'_>) -> Result<KspOutputs, String> {
 
     let mut cmd = Command::new(&req.toolchain.java);
     cmd.arg("-XX:TieredStopAtLevel=1")
-        .arg(jvm_heap_arg_for(JvmHeapProfile::Kotlinc))
+        .arg(jvm_heap_arg_for(JvmHeapProfile::Ksp))
         .arg("-cp")
         .arg(runtime_cp.join(":"))
         .arg("com.google.devtools.ksp.cmdline.KSPJvmMain")

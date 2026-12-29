@@ -7,6 +7,7 @@ Pure-Rust Android & Wear OS build system for Linux and Termux ARM64 — build AP
 - Builds APKs and `.aab` bundles with Kotlin, Java, Jetpack Compose, KSP2, R8/resource shrinking, NDK, View Binding, and 16 KB page alignment.
 - Fast dependency resolution with Maven metadata, shared caches, warm Kotlin/D8/KSP daemons, incremental Kotlin compilation, and content-addressed build caching.
 - Zero external Rust crates and a small (~2.1 MB) release binary.
+- Memory-aware scheduling: heap caps, worker counts, parallel stages, daemon lifetime, and the KSP daemon adapt to available RAM; low-memory hosts fall back to sequential stages and one-shot KSP automatically.
 - Deterministic APK/ZIP output, parseable build summaries, prioritized warnings, and clear offline/remote cache support.
 - Checksum-verified dependency resolution: lockfiles record verification provenance, unverified artifacts are called out loudly, and `--require-checksums` makes them a hard error. Project shell hooks/transforms only run with `--allow-hooks`.
 

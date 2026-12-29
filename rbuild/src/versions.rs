@@ -16,8 +16,9 @@
 //! ```
 //!
 //! Runtime memory tuning can also be overridden without rebuilding:
-//! `RBUILD_JVM_HEAP` (e.g. `1536m`), `RBUILD_MAX_WORKERS`, and
-//! `RBUILD_DAEMON_IDLE_SECS` (default `600`).
+//! `RBUILD_JVM_HEAP` (e.g. `1536m`), `RBUILD_MAX_WORKERS`,
+//! `RBUILD_DAEMON_IDLE_SECS` (default `600`), `RBUILD_PARALLEL_STAGES`
+//! (`1`/`0`), and `RBUILD_MEMORY_MODE` (`normal|constrained|critical`).
 
 use std::env;
 use std::fs;
@@ -292,26 +293,169 @@ pub fn apply_versions_toml(cfg: &mut EcosystemVersions, raw: &str) {
     }
 }
 
-/// Returns a bounded worker count scaled to host CPU cores and RAM (preventing memory pressure
-/// on 4–6 GB Termux tablets/phones). Override anytime via `RBUILD_MAX_WORKERS`.
-pub fn cpu_worker_count(max_workers: usize) -> usize {
-    let hard_max = max_workers.max(1);
-    if let Ok(v) = env::var("RBUILD_MAX_WORKERS") {
-        if let Ok(n) = v.trim().parse::<usize>() {
-            if n >= 1 {
-                return n.min(hard_max);
-            }
+/// Available-memory threshold (MiB) below which rbuild leaves normal mode:
+/// parallel stages and the resident KSP daemon are disabled.
+pub const MEMORY_CONSTRAINED_AVAIL_MB: u64 = 2048;
+/// Available-memory threshold (MiB) for critical pressure: minimal workers,
+/// short daemon idle timeout, and idle daemons stopped after the build.
+pub const MEMORY_CRITICAL_AVAIL_MB: u64 = 1200;
+/// Available-memory threshold (MiB) below which idle daemons are stopped
+/// after a build (safety valve).
+pub const MEMORY_STOP_DAEMONS_AVAIL_MB: u64 = 1024;
+
+/// Host memory pressure tier, decided once per build from a single snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryMode {
+    /// Enough RAM: parallel stages, warm KSP daemon, long daemon idle timeout.
+    Normal,
+    /// Tight RAM: sequential stages, one-shot KSP CLI, shorter idle timeout.
+    Constrained,
+    /// Very low RAM: minimal workers, shortest idle timeout, stop daemons after build.
+    Critical,
+}
+
+impl MemoryMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MemoryMode::Normal => "normal",
+            MemoryMode::Constrained => "constrained",
+            MemoryMode::Critical => "critical",
         }
     }
-    let cpus = thread::available_parallelism()
+}
+
+/// Memory policy snapshot for one rbuild process/build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryBudget {
+    pub total_mb: Option<u64>,
+    pub available_mb: Option<u64>,
+    pub mode: MemoryMode,
+    /// May library DEXing overlap with Kotlin compilation?
+    pub parallel_stages: bool,
+    /// May KSP run in a resident daemon JVM?
+    pub ksp_daemon: bool,
+    /// Stop idle build daemons at the end of the build if memory is tight?
+    pub stop_daemons_after_build: bool,
+    /// Worker cap for hash/download/AAR/KSP/D8 fallback pools.
+    pub max_workers: usize,
+    /// Thread count for the D8 daemon batch pool.
+    pub d8_threads: usize,
+    /// Idle lifetime for freshly spawned build daemons.
+    pub daemon_idle_secs: u64,
+    pub kotlinc_heap_mb: u64,
+    pub ksp_heap_mb: u64,
+    pub d8_heap_mb: u64,
+    pub r8_heap_mb: u64,
+}
+
+impl MemoryBudget {
+    pub fn heap_mb_for(&self, profile: JvmHeapProfile) -> u64 {
+        match profile {
+            JvmHeapProfile::Kotlinc => self.kotlinc_heap_mb,
+            JvmHeapProfile::Ksp => self.ksp_heap_mb,
+            JvmHeapProfile::D8 => self.d8_heap_mb,
+            JvmHeapProfile::R8 => self.r8_heap_mb,
+        }
+    }
+
+    /// Compact human-readable summary for `rbuild doctor` / diagnostics.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} mode ({} stages, KSP daemon {}, avail {} MiB, workers {}, D8 threads {}, idle {}s; heaps kt {}m/ksp {}m/d8 {}m/r8 {}m)",
+            self.mode.as_str(),
+            if self.parallel_stages {
+                "parallel"
+            } else {
+                "sequential"
+            },
+            if self.ksp_daemon { "on" } else { "off" },
+            self.available_mb
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "?".to_string()),
+            self.max_workers,
+            self.d8_threads,
+            self.daemon_idle_secs,
+            self.kotlinc_heap_mb,
+            self.ksp_heap_mb,
+            self.d8_heap_mb,
+            self.r8_heap_mb
+        )
+    }
+}
+
+/// Parses an explicit `RBUILD_MEMORY_MODE` override (`normal|constrained|critical`).
+pub fn parse_memory_mode(v: &str) -> Option<MemoryMode> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "normal" => Some(MemoryMode::Normal),
+        "constrained" | "low" => Some(MemoryMode::Constrained),
+        "critical" | "minimal" => Some(MemoryMode::Critical),
+        _ => None,
+    }
+}
+
+/// Parses boolean-ish env flag values (`1/true/yes`, `0/false/no`).
+pub fn parse_bool_flag(v: &str) -> Option<bool> {
+    let t = v.trim();
+    if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("no") {
+        return Some(false);
+    }
+    if t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes") {
+        return Some(true);
+    }
+    None
+}
+
+fn available_cpus() -> usize {
+    thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(2);
-    let ram_cap = match detect_total_ram_mb() {
-        Some(total) if total <= 3500 => 2,
+        .unwrap_or(2)
+}
+
+fn max_workers_env_override() -> Option<usize> {
+    env::var("RBUILD_MAX_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n >= 1)
+}
+
+/// Pure worker-count calculation shared by `cpu_worker_count` and the memory budget.
+/// Applies CPU, total-RAM, and live available-memory caps (or an explicit override).
+pub fn worker_count_for(
+    max_workers: usize,
+    total_mb: Option<u64>,
+    available_mb: Option<u64>,
+    cpus: usize,
+    override_n: Option<usize>,
+) -> usize {
+    let hard_max = max_workers.max(1);
+    if let Some(n) = override_n {
+        if n >= 1 {
+            return n.min(hard_max);
+        }
+    }
+    let ram_cap = match total_mb {
+        Some(total) if total <= 4500 => 2,
         Some(total) if total <= 6500 => 4,
         _ => hard_max,
     };
-    cpus.clamp(1, hard_max.min(ram_cap))
+    let mem_cap = match available_mb {
+        Some(avail) if avail < 1800 => 2,
+        Some(avail) if avail < 3000 => 3,
+        _ => hard_max,
+    };
+    cpus.clamp(1, hard_max.min(ram_cap).min(mem_cap))
+}
+
+/// Returns a bounded worker count scaled to host CPU cores and RAM (preventing memory pressure
+/// on 4–6 GB Termux tablets/phones). Override anytime via `RBUILD_MAX_WORKERS`.
+pub fn cpu_worker_count(max_workers: usize) -> usize {
+    worker_count_for(
+        max_workers,
+        detect_total_ram_mb(),
+        detect_available_ram_mb(),
+        available_cpus(),
+        max_workers_env_override(),
+    )
 }
 
 /// Reads total host RAM in MiB from `/proc/meminfo` (available on Linux and Termux Android).
@@ -339,8 +483,42 @@ fn parse_meminfo_mb(key: &str) -> Option<u64> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JvmHeapProfile {
     Kotlinc,
+    Ksp,
     D8,
     R8,
+}
+
+fn base_jvm_heap_mb(total_mb: Option<u64>, profile: JvmHeapProfile) -> u64 {
+    match (total_mb, profile) {
+        (Some(t), JvmHeapProfile::Kotlinc) if t <= 3500 => 1024,
+        (Some(t), JvmHeapProfile::Ksp) if t <= 3500 => 768,
+        (Some(t), JvmHeapProfile::D8) if t <= 3500 => 768,
+        (Some(t), JvmHeapProfile::R8) if t <= 3500 => 1024,
+
+        (Some(t), JvmHeapProfile::Kotlinc) if t <= 4500 => 1280,
+        (Some(t), JvmHeapProfile::Ksp) if t <= 4500 => 1024,
+        (Some(t), JvmHeapProfile::D8) if t <= 4500 => 768,
+        (Some(t), JvmHeapProfile::R8) if t <= 4500 => 1280,
+
+        (Some(t), JvmHeapProfile::Kotlinc) if t <= 6500 => 1536,
+        (Some(t), JvmHeapProfile::Ksp) if t <= 6500 => 1280,
+        (Some(t), JvmHeapProfile::D8) if t <= 6500 => 1024,
+        (Some(t), JvmHeapProfile::R8) if t <= 6500 => 1536,
+
+        (Some(t), JvmHeapProfile::Kotlinc) if t <= 9000 => 2560,
+        (Some(t), JvmHeapProfile::Ksp) if t <= 9000 => 1536,
+        (Some(t), JvmHeapProfile::D8) if t <= 9000 => 1536,
+        (Some(t), JvmHeapProfile::R8) if t <= 9000 => 2560,
+
+        (Some(_), JvmHeapProfile::Kotlinc) => 3072,
+        (Some(_), JvmHeapProfile::Ksp) => 2048,
+        (Some(_), JvmHeapProfile::D8) => 2048,
+        (Some(_), JvmHeapProfile::R8) => 3072,
+
+        (None, JvmHeapProfile::Ksp) => 1280,
+        (None, JvmHeapProfile::D8) => 1024,
+        (None, _) => 1536,
+    }
 }
 
 /// Computes a sensible JVM heap size in MiB for the given total/available RAM and tool profile.
@@ -348,46 +526,21 @@ pub enum JvmHeapProfile {
 /// On 6 GB ARM64 devices (~5500-6200 MiB `MemTotal`), capping `kotlinc` at 1024 MiB causes heavy
 /// Full GC thrashing (3-4x slower compiles, up to 11m on Wearsic), while 1536 MiB provides the optimal
 /// performance without memory pressure or swapping when Kotlin and D8 daemons share RAM.
+///
+/// When live `MemAvailable` is tight, the heap tapers down with a *dynamic* floor
+/// (512 MiB for Kotlin/R8, 384 MiB for KSP/D8) instead of clamping back up to a
+/// large floor that would ignore the actual memory pressure.
 pub fn compute_jvm_heap_mb(
     total_mb: Option<u64>,
     avail_mb: Option<u64>,
     profile: JvmHeapProfile,
 ) -> u64 {
-    let base = match (total_mb, profile) {
-        (Some(t), JvmHeapProfile::Kotlinc) if t <= 3500 => 1024,
-        (Some(t), JvmHeapProfile::D8) if t <= 3500 => 768,
-        (Some(t), JvmHeapProfile::R8) if t <= 3500 => 1024,
-
-        (Some(t), JvmHeapProfile::Kotlinc) if t <= 4500 => 1280,
-        (Some(t), JvmHeapProfile::D8) if t <= 4500 => 768,
-        (Some(t), JvmHeapProfile::R8) if t <= 4500 => 1280,
-
-        (Some(t), JvmHeapProfile::Kotlinc) if t <= 6500 => 1536,
-        (Some(t), JvmHeapProfile::D8) if t <= 6500 => 1024,
-        (Some(t), JvmHeapProfile::R8) if t <= 6500 => 1536,
-
-        (Some(t), JvmHeapProfile::Kotlinc) if t <= 9000 => 2560,
-        (Some(t), JvmHeapProfile::D8) if t <= 9000 => 1536,
-        (Some(t), JvmHeapProfile::R8) if t <= 9000 => 2560,
-
-        (Some(_), JvmHeapProfile::Kotlinc) => 3072,
-        (Some(_), JvmHeapProfile::D8) => 2048,
-        (Some(_), JvmHeapProfile::R8) => 3072,
-
-        (None, JvmHeapProfile::D8) => 1024,
-        (None, _) => 1536,
-    };
-
-    // Only taper down when live MemAvailable is genuinely tight, keeping a sane floor so we don't
-    // fall back into severe GC thrashing unnecessarily.
+    let base = base_jvm_heap_mb(total_mb, profile);
     if let Some(avail) = avail_mb {
-        let headroom = match profile {
-            JvmHeapProfile::Kotlinc | JvmHeapProfile::R8 => 768,
-            JvmHeapProfile::D8 => 640,
-        };
-        let floor = match profile {
-            JvmHeapProfile::Kotlinc | JvmHeapProfile::R8 => 1280,
-            JvmHeapProfile::D8 => 768,
+        let (headroom, floor) = match profile {
+            JvmHeapProfile::Kotlinc | JvmHeapProfile::R8 => (768, 512),
+            JvmHeapProfile::Ksp => (512, 384),
+            JvmHeapProfile::D8 => (640, 384),
         };
         if avail < base + headroom {
             let safe = avail.saturating_sub(headroom);
@@ -398,8 +551,103 @@ pub fn compute_jvm_heap_mb(
     base
 }
 
+/// Pure memory-budget computation for a given RAM snapshot and optional
+/// `RBUILD_PARALLEL_STAGES` override.
+pub fn memory_budget_for(
+    total_mb: Option<u64>,
+    available_mb: Option<u64>,
+    parallel_override: Option<bool>,
+) -> MemoryBudget {
+    memory_budget_for_mode(total_mb, available_mb, parallel_override, None)
+}
+
+/// Like [`memory_budget_for`], with an optional forced [`MemoryMode`]
+/// (`RBUILD_MEMORY_MODE=normal|constrained|critical`).
+pub fn memory_budget_for_mode(
+    total_mb: Option<u64>,
+    available_mb: Option<u64>,
+    parallel_override: Option<bool>,
+    mode_override: Option<MemoryMode>,
+) -> MemoryBudget {
+    let effective_avail = available_mb
+        .or_else(|| total_mb.map(|t| t / 2))
+        .unwrap_or(8192);
+    let normal =
+        effective_avail >= MEMORY_CONSTRAINED_AVAIL_MB && total_mb.is_none_or(|t| t >= 4096);
+    let detected_mode = if normal {
+        MemoryMode::Normal
+    } else if effective_avail >= MEMORY_CRITICAL_AVAIL_MB {
+        MemoryMode::Constrained
+    } else {
+        MemoryMode::Critical
+    };
+    let mode = mode_override.unwrap_or(detected_mode);
+    let parallel_stages = parallel_override.unwrap_or(mode == MemoryMode::Normal);
+    let ksp_daemon = mode == MemoryMode::Normal;
+    let stop_daemons_after_build = mode == MemoryMode::Critical;
+    let max_workers = worker_count_for(
+        8,
+        total_mb,
+        available_mb,
+        available_cpus(),
+        max_workers_env_override(),
+    );
+    // On 6 GB-class devices, limit D8's parallel batch pool so it does not
+    // starve/overcommit while overlapped with the Kotlin compiler.
+    let d8_threads = if total_mb.is_some_and(|t| t <= 6500) {
+        if parallel_stages {
+            max_workers.min(3)
+        } else {
+            max_workers.min(2)
+        }
+    } else {
+        max_workers
+    };
+    let daemon_idle_secs = match mode {
+        MemoryMode::Normal => DEFAULT_DAEMON_IDLE_SECS,
+        MemoryMode::Constrained => 180,
+        MemoryMode::Critical => 60,
+    };
+    MemoryBudget {
+        total_mb,
+        available_mb,
+        mode,
+        parallel_stages,
+        ksp_daemon,
+        stop_daemons_after_build,
+        max_workers,
+        d8_threads,
+        daemon_idle_secs,
+        kotlinc_heap_mb: compute_jvm_heap_mb(total_mb, available_mb, JvmHeapProfile::Kotlinc),
+        ksp_heap_mb: compute_jvm_heap_mb(total_mb, available_mb, JvmHeapProfile::Ksp),
+        d8_heap_mb: compute_jvm_heap_mb(total_mb, available_mb, JvmHeapProfile::D8),
+        r8_heap_mb: compute_jvm_heap_mb(total_mb, available_mb, JvmHeapProfile::R8),
+    }
+}
+
+static MEMORY_SNAPSHOT: OnceLock<(Option<u64>, Option<u64>)> = OnceLock::new();
+
+/// Returns the process-wide memory budget, computed from a RAM snapshot taken
+/// once from `/proc/meminfo` so every daemon spawn and stage decision in a
+/// build agrees. Environment overrides (`RBUILD_PARALLEL_STAGES`,
+/// `RBUILD_MEMORY_MODE`, `RBUILD_MAX_WORKERS`) are applied on every call.
+pub fn memory_budget() -> MemoryBudget {
+    let (total, avail) =
+        *MEMORY_SNAPSHOT.get_or_init(|| (detect_total_ram_mb(), detect_available_ram_mb()));
+    let parallel_override = env::var("RBUILD_PARALLEL_STAGES")
+        .ok()
+        .and_then(|v| parse_bool_flag(&v));
+    let mode_override = env::var("RBUILD_MEMORY_MODE")
+        .ok()
+        .and_then(|v| parse_memory_mode(&v));
+    match mode_override {
+        Some(mode) => memory_budget_for_mode(total, avail, parallel_override, Some(mode)),
+        None => memory_budget_for(total, avail, parallel_override),
+    }
+}
+
 /// Returns the idle lifetime for warm build daemons in seconds.
-/// Override with `RBUILD_DAEMON_IDLE_SECS` (default 600).
+/// Override with `RBUILD_DAEMON_IDLE_SECS` (default 600, lower under memory pressure).
 pub fn daemon_idle_secs() -> u64 {
     if let Ok(v) = env::var("RBUILD_DAEMON_IDLE_SECS") {
         if let Ok(n) = v.trim().parse::<u64>() {
@@ -408,7 +656,7 @@ pub fn daemon_idle_secs() -> u64 {
             }
         }
     }
-    DEFAULT_DAEMON_IDLE_SECS
+    memory_budget().daemon_idle_secs
 }
 
 /// Returns the `-Xmx...` flag for the requested JVM tool profile.
@@ -423,7 +671,7 @@ pub fn jvm_heap_arg_for(profile: JvmHeapProfile) -> String {
             return format!("-Xmx{t}");
         }
     }
-    let mb = compute_jvm_heap_mb(detect_total_ram_mb(), detect_available_ram_mb(), profile);
+    let mb = memory_budget().heap_mb_for(profile);
     format!("-Xmx{mb}m")
 }
 
@@ -433,14 +681,17 @@ pub fn jvm_heap_arg() -> String {
     jvm_heap_arg_for(JvmHeapProfile::Kotlinc)
 }
 
-/// Returns GC flags that encourage resident build daemons to release unused heap pages back to
-/// the OS when idle, important on 4-6 GB tablets where Kotlin and D8 daemons share RAM.
+/// Returns GC/memory flags that encourage resident build daemons to release
+/// unused heap pages back to the OS when idle, and cap metaspace (measured
+/// peak: Kotlin ~85 MiB, KSP ~77 MiB, D8 ~32 MiB on Wearsic) so a runaway
+/// daemon can't grow unboundedly on 4-6 GB devices.
 pub fn jvm_gc_args() -> Vec<String> {
     vec![
         "-XX:+UseG1GC".to_string(),
         "-XX:SoftRefLRUPolicyMSPerMB=50".to_string(),
         "-XX:MinHeapFreeRatio=15".to_string(),
         "-XX:MaxHeapFreeRatio=35".to_string(),
+        "-XX:MaxMetaspaceSize=512m".to_string(),
     ]
 }
 
@@ -529,6 +780,15 @@ mod tests {
     }
 
     #[test]
+    fn jvm_gc_args_bound_metaspace_and_release_heap() {
+        let args = jvm_gc_args();
+        assert!(args.iter().any(|a| a == "-XX:+UseG1GC"));
+        assert!(args.iter().any(|a| a == "-XX:MinHeapFreeRatio=15"));
+        assert!(args.iter().any(|a| a == "-XX:MaxHeapFreeRatio=35"));
+        assert!(args.iter().any(|a| a == "-XX:MaxMetaspaceSize=512m"));
+    }
+
+    #[test]
     fn sizes_jvm_heap_sensibly_for_6gb_and_other_devices() {
         // 3 GB device
         assert_eq!(
@@ -557,10 +817,24 @@ mod tests {
             compute_jvm_heap_mb(Some(5846), Some(3400), JvmHeapProfile::D8),
             1024
         );
-        // 6 GB device with tight MemAvailable (2000 MiB) tapers safely to floor 1280m
+        // KSP profile (6 GB device)
+        assert_eq!(
+            compute_jvm_heap_mb(Some(5846), Some(3400), JvmHeapProfile::Ksp),
+            1280
+        );
+        // 6 GB device with tight MemAvailable (2000 MiB) tapers dynamically to 1152m
         assert_eq!(
             compute_jvm_heap_mb(Some(5846), Some(2000), JvmHeapProfile::Kotlinc),
-            1280
+            1152
+        );
+        // Under real pressure the dynamic floor drops below the old 1280m clamp
+        assert_eq!(
+            compute_jvm_heap_mb(Some(5846), Some(1300), JvmHeapProfile::Kotlinc),
+            512
+        );
+        assert_eq!(
+            compute_jvm_heap_mb(Some(5846), Some(900), JvmHeapProfile::D8),
+            384
         );
         // 8 GB and 12 GB devices
         assert_eq!(
@@ -571,5 +845,95 @@ mod tests {
             compute_jvm_heap_mb(Some(12288), Some(9000), JvmHeapProfile::Kotlinc),
             3072
         );
+    }
+
+    #[test]
+    fn memory_budget_modes_and_split() {
+        // 6 GB device with plenty available -> Normal, parallel + KSP daemon.
+        let normal = memory_budget_for(Some(5846), Some(2600), None);
+        assert_eq!(normal.mode, MemoryMode::Normal);
+        assert!(normal.parallel_stages);
+        assert!(normal.ksp_daemon);
+        assert!(!normal.stop_daemons_after_build);
+        assert_eq!(normal.max_workers, 3);
+        assert_eq!(normal.d8_threads, 3);
+        assert_eq!(normal.daemon_idle_secs, DEFAULT_DAEMON_IDLE_SECS);
+        assert_eq!(normal.kotlinc_heap_mb, 1536);
+        assert_eq!(normal.ksp_heap_mb, 1280);
+        assert_eq!(normal.d8_heap_mb, 1024);
+        assert_eq!(normal.heap_mb_for(JvmHeapProfile::R8), 1536);
+
+        // Env override can disable parallel stages while keeping normal heaps.
+        let forced_seq = memory_budget_for(Some(5846), Some(2600), Some(false));
+        assert_eq!(forced_seq.mode, MemoryMode::Normal);
+        assert!(!forced_seq.parallel_stages);
+        assert_eq!(forced_seq.d8_threads, 2);
+
+        // Tight memory (1500 MiB available) -> Constrained: sequential, no KSP daemon.
+        let tight = memory_budget_for(Some(5846), Some(1500), None);
+        assert_eq!(tight.mode, MemoryMode::Constrained);
+        assert!(!tight.parallel_stages);
+        assert!(!tight.ksp_daemon);
+        assert!(!tight.stop_daemons_after_build);
+        assert_eq!(tight.max_workers, 2);
+        assert_eq!(tight.d8_threads, 2);
+        assert_eq!(tight.daemon_idle_secs, 180);
+        assert!(tight.kotlinc_heap_mb <= 1024);
+        assert!(tight.ksp_heap_mb <= 1024);
+        assert!(tight.d8_heap_mb <= 768);
+
+        // Very low memory (900 MiB) -> Critical: stop daemons after build, 60s idle.
+        let critical = memory_budget_for(Some(5846), Some(900), None);
+        assert_eq!(critical.mode, MemoryMode::Critical);
+        assert!(!critical.parallel_stages);
+        assert!(!critical.ksp_daemon);
+        assert!(critical.stop_daemons_after_build);
+        assert_eq!(critical.daemon_idle_secs, 60);
+        assert_eq!(critical.kotlinc_heap_mb, 512);
+        assert_eq!(critical.ksp_heap_mb, 384);
+        assert_eq!(critical.d8_heap_mb, 384);
+        assert!(critical.summary().contains("critical mode"));
+        assert!(critical.summary().contains("sequential stages"));
+
+        // 8 GB device keeps larger heaps and 8-thread D8 cap is not shrunk.
+        let big = memory_budget_for(Some(8192), Some(5000), None);
+        assert_eq!(big.mode, MemoryMode::Normal);
+        assert_eq!(big.kotlinc_heap_mb, 2560);
+        assert!(big.d8_threads >= 4);
+        assert!(big.summary().contains("parallel stages"));
+    }
+
+    #[test]
+    fn worker_count_respects_memory_and_override() {
+        // 6 GB total, plenty available, 8 CPUs -> 4 worker cap from total RAM table.
+        assert_eq!(worker_count_for(8, Some(5846), Some(4000), 8, None), 4);
+        // Tight available memory caps to 3 then 2.
+        assert_eq!(worker_count_for(8, Some(5846), Some(2500), 8, None), 3);
+        assert_eq!(worker_count_for(8, Some(5846), Some(1400), 8, None), 2);
+        // 4 GB device caps to 2.
+        assert_eq!(worker_count_for(8, Some(4000), Some(2000), 8, None), 2);
+        // Explicit env override wins (clamped by max_workers).
+        assert_eq!(worker_count_for(8, Some(4000), Some(1200), 8, Some(6)), 6);
+        assert_eq!(worker_count_for(4, Some(5846), Some(1200), 8, Some(6)), 4);
+        // CPU count cap.
+        assert_eq!(worker_count_for(8, Some(8192), Some(8000), 2, None), 2);
+        assert_eq!(parse_memory_mode("normal"), Some(MemoryMode::Normal));
+        assert_eq!(
+            parse_memory_mode("Constrained"),
+            Some(MemoryMode::Constrained)
+        );
+        assert_eq!(parse_memory_mode("critical"), Some(MemoryMode::Critical));
+        assert_eq!(parse_memory_mode("minimal"), Some(MemoryMode::Critical));
+        assert_eq!(parse_memory_mode("bogus"), None);
+        // Forced mode overrides detection but keeps heap sizing data-driven.
+        let forced =
+            memory_budget_for_mode(Some(5846), Some(2800), None, Some(MemoryMode::Constrained));
+        assert_eq!(forced.mode, MemoryMode::Constrained);
+        assert!(!forced.parallel_stages);
+        assert!(!forced.ksp_daemon);
+        assert_eq!(forced.daemon_idle_secs, 180);
+        assert_eq!(parse_bool_flag("YES"), Some(true));
+        assert_eq!(parse_bool_flag("0"), Some(false));
+        assert_eq!(parse_bool_flag("maybe"), None);
     }
 }

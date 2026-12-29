@@ -662,7 +662,7 @@ pub fn ensure_d8_daemon_running(
         .try_clone()
         .map_err(|e| format!("failed to clone log handle: {e}"))?;
 
-    let threads = cpu_worker_count(8);
+    let threads = crate::versions::memory_budget().d8_threads;
     let token = crate::cas::generate_daemon_token();
     let cp = format!(
         "{}:{}:{}",

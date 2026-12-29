@@ -39,7 +39,10 @@ use crate::plugins::{
 };
 use crate::resolver::{resolve_dependencies_with_excludes_require, VariantPlatform};
 use crate::ui::{fmt_bytes, format_command_failure, LiveProgress};
-use crate::versions::{cpu_worker_count, detect_total_ram_mb, jvm_heap_arg_for, JvmHeapProfile};
+use crate::versions::{
+    cpu_worker_count, detect_available_ram_mb, jvm_heap_arg_for, memory_budget, JvmHeapProfile,
+    MemoryMode, MEMORY_STOP_DAEMONS_AVAIL_MB,
+};
 use crate::view_binding::{classpath_has_androidx_viewbinding, generate_view_bindings};
 use crate::workspace::{resolve_build_order, validate_workspace_policies};
 use crate::zip_append::append_files_to_apk_with_level;
@@ -1463,26 +1466,48 @@ impl Drop for BackgroundDex {
 }
 
 /// Whether independent stages (D8 library dexing + Kotlin compilation) may run
-/// concurrently. Enabled by default on hosts with at least 4 GB RAM; override
-/// with `RBUILD_PARALLEL_STAGES=1` or `RBUILD_PARALLEL_STAGES=0`.
-fn parse_parallel_stages_flag(v: &str) -> Option<bool> {
-    let t = v.trim();
-    if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("no") {
-        return Some(false);
-    }
-    if t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes") {
-        return Some(true);
-    }
-    None
+/// concurrently. Decided by the process memory budget (normal mode requires
+/// at least 2048 MiB available and 4 GB total RAM); `RBUILD_PARALLEL_STAGES`
+/// overrides the decision.
+fn parallel_stages_enabled() -> bool {
+    memory_budget().parallel_stages
 }
 
-fn parallel_stages_enabled() -> bool {
-    if let Ok(v) = std::env::var("RBUILD_PARALLEL_STAGES") {
-        if let Some(flag) = parse_parallel_stages_flag(&v) {
-            return flag;
-        }
+/// Safety valve: if memory was tight during/after the build, stop idle build
+/// daemons (KSP first, then D8, then Kotlin) so the device stays responsive.
+/// Daemons restart on demand at the next build.
+fn maybe_release_daemons_under_pressure(cache_root: &Path, warnings: &mut Vec<String>) {
+    if cfg!(test) {
+        return;
     }
-    detect_total_ram_mb().is_none_or(|mb| mb >= 4096)
+    let budget = memory_budget();
+    let avail_now = detect_available_ram_mb();
+    let under_pressure = budget.stop_daemons_after_build
+        || avail_now.is_some_and(|mb| mb < MEMORY_STOP_DAEMONS_AVAIL_MB);
+    if !under_pressure {
+        return;
+    }
+    let mut stopped: Vec<&str> = Vec::new();
+    if crate::ksp::stop_ksp_daemon(cache_root).unwrap_or(false) {
+        stopped.push("KSP");
+    }
+    if detect_available_ram_mb().is_some_and(|mb| mb < MEMORY_STOP_DAEMONS_AVAIL_MB)
+        && crate::d8_batch::stop_d8_daemon(cache_root).unwrap_or(false)
+    {
+        stopped.push("D8");
+    }
+    if detect_available_ram_mb().is_some_and(|mb| mb < MEMORY_STOP_DAEMONS_AVAIL_MB)
+        && crate::kt_daemon::stop_daemon(cache_root).unwrap_or(false)
+    {
+        stopped.push("Kotlin");
+    }
+    if !stopped.is_empty() {
+        warnings.push(format!(
+            "low memory ({} MiB available): stopped idle {} daemon(s) to free RAM; the next build restarts them on demand",
+            avail_now.unwrap_or(0),
+            stopped.join("/")
+        ));
+    }
 }
 
 /// Dexes all library JARs (external deps, compiler-plugin runtime JARs, and the
@@ -1752,6 +1777,7 @@ fn run_module_ksp_stage(
 
     ui.start_stage(&format!("ksp :{}", module.name));
     let t_ksp = Instant::now();
+    let effective_use_daemon = use_daemon && memory_budget().ksp_daemon;
     let ksp_out = run_ksp2(KspRequest {
         module,
         project_dir,
@@ -1762,7 +1788,7 @@ fn run_module_ksp_stage(
         cache_root: cas.root(),
         toolchain,
         offline,
-        use_daemon,
+        use_daemon: effective_use_daemon,
     })?;
     let mut kotlin_sources = Vec::new();
     collect_files(&ksp_out.kotlin_dir, "kt", &mut kotlin_sources)?;
@@ -1809,7 +1835,7 @@ pub fn build_workspace_target(
     out_dir: &Path,
 ) -> Result<BuildResult, String> {
     let mut ui = LiveProgress::new();
-    let res = build_workspace_target_inner(
+    let mut res = build_workspace_target_inner(
         ws,
         project_dir,
         target_name,
@@ -1821,6 +1847,9 @@ pub fn build_workspace_target(
     );
     if res.is_err() {
         ui.fail_active();
+    }
+    if let Ok(ref mut result) = res {
+        maybe_release_daemons_under_pressure(cas.root(), &mut result.warnings);
     }
     res
 }
@@ -1840,6 +1869,29 @@ fn build_workspace_target_inner(
     let mut stages = Vec::new();
     let mut warnings = Vec::new();
     let build_type = opts.build_type;
+
+    // Single memory-policy snapshot for this build: determines whether stages
+    // may overlap, whether KSP uses a resident daemon, worker limits, daemon
+    // heap caps, and daemon idle timeouts.
+    let budget = memory_budget();
+    if !budget.ksp_daemon {
+        // In constrained/critical memory modes avoid keeping a third resident JVM.
+        let _ = crate::ksp::stop_ksp_daemon(cas.root());
+    }
+    if budget.mode != MemoryMode::Normal {
+        warnings.push(format!(
+            "{} mode ({} MiB available): {} stages, KSP {}, {} workers",
+            budget.mode.as_str(),
+            budget.available_mb.unwrap_or(0),
+            if budget.parallel_stages {
+                "parallel"
+            } else {
+                "sequential"
+            },
+            if budget.ksp_daemon { "daemon" } else { "CLI" },
+            budget.max_workers
+        ));
+    }
 
     // Project-defined exec surfaces (workspace/module `[hooks]` and shell
     // `bytecode_transforms` in rbuild.toml) share the same opt-in gate as
@@ -5443,14 +5495,14 @@ shrink = true
 
     #[test]
     fn parallel_stages_flag_parsing() {
-        assert_eq!(parse_parallel_stages_flag("1"), Some(true));
-        assert_eq!(parse_parallel_stages_flag("true"), Some(true));
-        assert_eq!(parse_parallel_stages_flag("YES"), Some(true));
-        assert_eq!(parse_parallel_stages_flag("0"), Some(false));
-        assert_eq!(parse_parallel_stages_flag("false"), Some(false));
-        assert_eq!(parse_parallel_stages_flag("no"), Some(false));
-        assert_eq!(parse_parallel_stages_flag("maybe"), None);
-        assert_eq!(parse_parallel_stages_flag(""), None);
+        assert_eq!(crate::versions::parse_bool_flag("1"), Some(true));
+        assert_eq!(crate::versions::parse_bool_flag("true"), Some(true));
+        assert_eq!(crate::versions::parse_bool_flag("YES"), Some(true));
+        assert_eq!(crate::versions::parse_bool_flag("0"), Some(false));
+        assert_eq!(crate::versions::parse_bool_flag("false"), Some(false));
+        assert_eq!(crate::versions::parse_bool_flag("no"), Some(false));
+        assert_eq!(crate::versions::parse_bool_flag("maybe"), None);
+        assert_eq!(crate::versions::parse_bool_flag(""), None);
     }
 
     #[test]

@@ -859,6 +859,7 @@ fn run() -> Result<(), String> {
             let cpu_workers = versions::cpu_worker_count(8);
             let jvm_heap = versions::jvm_heap_arg();
             let ram_mb = versions::detect_total_ram_mb();
+            let mem_budget = versions::memory_budget();
             let versions_info = plugins::probe_toolchain_versions(&tc);
             let ws_opt = if cli.project_dir.join("rbuild.toml").is_file() {
                 load_workspace(&cli.project_dir).ok()
@@ -930,12 +931,20 @@ fn run() -> Result<(), String> {
                 }
                 checks_json.push(']');
                 let shared_cache = cas::shared_cache_dir();
+                let avail_json = mem_budget
+                    .available_mb
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".to_string());
                 println!(
-                    "{{\"version\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"cpu_workers\":{cpu_workers},\"jvm_heap\":\"{}\",\"total_ram_mb\":{ram_json},\"shared_cache\":\"{}\",\"versions_override\":{ov_json},\"sdk_root\":\"{}\",\"build_tools\":\"{}\",\"platform\":\"{}\",\"kotlinc\":\"{}\",\"r8\":\"{}\",\"r8_supports_resources\":{},\"aapt2\":\"{}\",\"ndk\":{ndk_json},\"ndk_revision\":{ndk_rev_json},\"ndk_prebuilt\":{ndk_tag_json},\"ndk_host_compat\":{ndk_compat_json},\"compat_checks\":{checks_json}}}",
+                    "{{\"version\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"cpu_workers\":{cpu_workers},\"jvm_heap\":\"{}\",\"total_ram_mb\":{ram_json},\"available_ram_mb\":{avail_json},\"memory_mode\":\"{}\",\"parallel_stages\":{},\"ksp_daemon\":{},\"d8_threads\":{},\"shared_cache\":\"{}\",\"versions_override\":{ov_json},\"sdk_root\":\"{}\",\"build_tools\":\"{}\",\"platform\":\"{}\",\"kotlinc\":\"{}\",\"r8\":\"{}\",\"r8_supports_resources\":{},\"aapt2\":\"{}\",\"ndk\":{ndk_json},\"ndk_revision\":{ndk_rev_json},\"ndk_prebuilt\":{ndk_tag_json},\"ndk_host_compat\":{ndk_compat_json},\"compat_checks\":{checks_json}}}",
                     esc(VERSION),
                     esc(env::consts::OS),
                     esc(env::consts::ARCH),
                     esc(&jvm_heap),
+                    mem_budget.mode.as_str(),
+                    mem_budget.parallel_stages,
+                    mem_budget.ksp_daemon,
+                    mem_budget.d8_threads,
                     esc(&shared_cache.display().to_string()),
                     esc(&tc.sdk_root.display().to_string()),
                     esc(&tc.build_tools_version),
@@ -971,6 +980,7 @@ fn run() -> Result<(), String> {
                     ram_mb.map(|m| format!(", RAM {m} MiB")).unwrap_or_default()
                 ),
             );
+            kv("memory budget", &mem_budget.summary());
             kv(
                 "shared cache",
                 &format!("{} (m2 + dex)", cas::shared_cache_dir().display()),

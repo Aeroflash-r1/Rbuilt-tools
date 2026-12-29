@@ -37,7 +37,7 @@ use crate::plugins::{
     generate_google_services_xml, resolve_google_services_json, resolve_module_compiler_plugins,
     run_build_hooks,
 };
-use crate::resolver::resolve_dependencies_with_excludes;
+use crate::resolver::{resolve_dependencies_with_excludes, VariantPlatform};
 use crate::ui::{fmt_bytes, format_command_failure, LiveProgress};
 use crate::versions::{cpu_worker_count, jvm_heap_arg_for, JvmHeapProfile};
 use crate::view_binding::{classpath_has_androidx_viewbinding, generate_view_bindings};
@@ -1586,6 +1586,7 @@ fn build_workspace_target_inner(
             &lockfile,
             &toolchain.kotlinc_fingerprint,
             opts.offline,
+            VariantPlatform::Android,
             Some(&progress_sink),
         )?;
         let aar_count = resolved.iter().filter(|a| a.ext == "aar").count();

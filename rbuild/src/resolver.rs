@@ -63,6 +63,61 @@ enum FetchTextOutcome {
     NetworkError(String),
 }
 
+/// Which runtime variant to prefer when selecting a Gradle Module Metadata
+/// variant. App dependencies target Android (aar/androidJvm); build-time tools
+/// (KSP processors/runtime, compiler plugins, unit tests) run on the host JVM
+/// and must prefer standard-jvm variants (e.g. Guava's `-jre` jar instead of
+/// its `-android` jar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VariantPlatform {
+    #[default]
+    Android,
+    HostJvm,
+}
+
+/// Returns the relative cache path for a resolved Maven artifact.
+/// Uses the file name from the resolved URL when it is a safe plain name so
+/// different GMM variants of the same coordinate (e.g. Guava's
+/// `guava-33.6.0-jre.jar` vs `guava-33.6.0-android.jar`) never overwrite each
+/// other in the shared m2 cache; otherwise falls back to the canonical
+/// `{artifact}-{version}.{ext}` name.
+fn artifact_cache_rel_path(
+    group: &str,
+    artifact: &str,
+    version: &str,
+    ext: &str,
+    url: &str,
+) -> String {
+    let canonical = format!("{artifact}-{version}.{ext}");
+    let url_name = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    let file_name = if is_safe_cache_file_name(url_name) {
+        url_name.to_string()
+    } else {
+        canonical
+    };
+    format!(
+        "{}/{}/{}/{}",
+        group.replace('.', "/"),
+        artifact,
+        version,
+        file_name
+    )
+}
+
+fn is_safe_cache_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', '\0'])
+        && !name.chars().any(|c| (c as u32) < 0x20)
+}
+
 /// A single Maven path segment (group label / artifact / version) must be a
 /// plain, non-traversing name. Remote POM/module/lockfile data is untrusted:
 /// a segment like `../../evil` or `/abs` must never reach a filesystem join.
@@ -142,6 +197,30 @@ pub fn resolve_dependencies_offline(
         lockfile_path,
         bundled_kotlin_version,
         offline,
+        VariantPlatform::Android,
+        None,
+    )
+}
+
+/// Same as `resolve_dependencies_offline`, but prefers standard-JVM variants.
+/// Use for build-time classpaths that run on the host JVM (KSP processors and
+/// runtime, compiler plugins, unit-test runner) rather than inside the APK.
+pub fn resolve_dependencies_offline_for_host(
+    roots: &[String],
+    repos: &[String],
+    cache_root: &Path,
+    lockfile_path: &Path,
+    bundled_kotlin_version: &str,
+    offline: bool,
+) -> Result<Vec<ResolvedArtifact>, String> {
+    resolve_dependencies_with_progress(
+        roots,
+        repos,
+        cache_root,
+        lockfile_path,
+        bundled_kotlin_version,
+        offline,
+        VariantPlatform::HostJvm,
         None,
     )
 }
@@ -149,6 +228,7 @@ pub fn resolve_dependencies_offline(
 /// Same as `resolve_dependencies_offline`, reporting wave metadata/download status into `progress`
 /// so a live terminal spinner can render single-line status cleanly without output races.
 #[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_dependencies_with_progress(
     roots: &[String],
     repos: &[String],
@@ -156,6 +236,7 @@ pub fn resolve_dependencies_with_progress(
     lockfile_path: &Path,
     bundled_kotlin_version: &str,
     offline: bool,
+    platform: VariantPlatform,
     progress: Option<&Arc<Mutex<String>>>,
 ) -> Result<Vec<ResolvedArtifact>, String> {
     resolve_dependencies_with_excludes(
@@ -166,6 +247,7 @@ pub fn resolve_dependencies_with_progress(
         lockfile_path,
         bundled_kotlin_version,
         offline,
+        platform,
         progress,
     )
 }
@@ -181,6 +263,7 @@ pub fn resolve_dependencies_with_excludes(
     lockfile_path: &Path,
     bundled_kotlin_version: &str,
     offline: bool,
+    platform: VariantPlatform,
     progress: Option<&Arc<Mutex<String>>>,
 ) -> Result<Vec<ResolvedArtifact>, String> {
     if roots.is_empty() {
@@ -202,9 +285,14 @@ pub fn resolve_dependencies_with_excludes(
     // Fast path: reuse rbuild.lock only if root specs, repos, excludes, and
     // the bundled Kotlin version all match. The Debug form of each list is
     // unambiguous (quoted/escaped), so no concatenation collisions are possible.
-    let key_src = format!(
+    // Host-JVM resolution gets a distinct key so old lockfiles that selected
+    // Android variants for build tools are regenerated.
+    let mut key_src = format!(
         "rbuild-lock-key-v2\nbundled_kotlin={bundled_kotlin_version:?}\nrepos={effective_repos:?}\nroots={roots:?}\nexcludes={excludes:?}"
     );
+    if platform == VariantPlatform::HostJvm {
+        key_src.push_str("\nvariant_platform=host-jvm");
+    }
     let roots_key = sha256_bytes(key_src.as_bytes());
     if lockfile_path.is_file() && lockfile_roots_key_matches(lockfile_path, &roots_key) {
         // The lockfile claims to match these roots, so any failure here
@@ -291,7 +379,14 @@ pub fn resolve_dependencies_with_excludes(
 
         // Prefetch uncached metadata in parallel for this entire BFS wave.
         if !offline {
-            prefetch_meta_wave(&wave, &effective_repos, &m2_cache, &meta_fetched, progress)?;
+            prefetch_meta_wave(
+                &wave,
+                &effective_repos,
+                &m2_cache,
+                &meta_fetched,
+                progress,
+                platform,
+            )?;
         }
 
         // Process wave deterministically on the coordinator thread.
@@ -319,6 +414,7 @@ pub fn resolve_dependencies_with_excludes(
                 offline,
                 meta_fetched: &meta_fetched,
                 progress,
+                platform,
             };
 
             let meta =
@@ -397,21 +493,30 @@ pub fn resolve_dependencies_with_excludes(
         if meta.url.is_empty() {
             continue;
         }
-        let rel_file = format!(
-            "{}/{}/{}/{}-{}.{}",
-            group.replace('.', "/"),
-            artifact,
-            version,
-            artifact,
-            version,
-            meta.ext
-        );
+        let rel_file = artifact_cache_rel_path(group, artifact, version, &meta.ext, &meta.url);
         let local_path = m2_join(&m2_cache, &rel_file)?;
-        if !local_path.is_file() {
+        let mut needs_download = !local_path.is_file();
+        if needs_download {
             let _ = try_seed_from_legacy_m2(&legacy_m2, &m2_cache, &rel_file);
+            needs_download = !local_path.is_file();
         }
-        if !local_path.is_file() {
+        // If the cached file exists but does not match the checksum published in
+        // `.module` metadata (e.g. a wrong-variant or corrupted file), treat it
+        // as a cache miss and re-download it.
+        let mut cached_mismatch: Option<String> = None;
+        if !needs_download && cached_artifact_needs_download(&local_path, meta.checksum.as_ref()) {
+            if let Some(expected) = &meta.checksum {
+                cached_mismatch = verify_expected_checksum(&local_path, expected).err();
+            }
+            needs_download = true;
+        }
+        if needs_download {
             if offline {
+                if let Some(reason) = &cached_mismatch {
+                    return Err(format!(
+                        "offline mode: cached artifact {group}:{artifact}:{version} failed checksum verification ({reason})"
+                    ));
+                }
                 return Err(format!(
                     "offline mode: missing cached artifact {group}:{artifact}:{version} ({})",
                     local_path.display()
@@ -582,6 +687,7 @@ fn prefetch_meta_batched(
     m2_cache: &Path,
     meta_fetched: &AtomicUsize,
     progress: Option<&Arc<Mutex<String>>>,
+    platform: VariantPlatform,
 ) -> Result<(), String> {
     if repos.is_empty() {
         return Ok(());
@@ -661,10 +767,10 @@ fn prefetch_meta_batched(
                 continue;
             }
             if let Ok(text) = fs::read_to_string(&t.module_cache) {
-                if extract_redirect_target(&text).is_some() {
+                if extract_redirect_target(&text, platform).is_some() {
                     continue;
                 }
-                if module_has_usable_variant(&text) {
+                if module_has_usable_variant(&text, platform) {
                     continue;
                 }
             }
@@ -696,7 +802,7 @@ fn prefetch_meta_batched(
                 continue;
             }
             if let Ok(text) = fs::read_to_string(&t.module_cache) {
-                if let Some((ag, am, av)) = extract_redirect_target(&text) {
+                if let Some((ag, am, av)) = extract_redirect_target(&text, platform) {
                     next_frontier.push((ag, am, av, t.depth + 1));
                 }
             }
@@ -712,6 +818,7 @@ fn prefetch_meta_wave(
     m2_cache: &Path,
     meta_fetched: &AtomicUsize,
     progress: Option<&Arc<Mutex<String>>>,
+    platform: VariantPlatform,
 ) -> Result<(), String> {
     let to_fetch: Vec<&DepSpec> = wave
         .iter()
@@ -734,7 +841,7 @@ fn prefetch_meta_wave(
             if mod_p.is_file() {
                 return !fs::read_to_string(&mod_p)
                     .ok()
-                    .is_some_and(|t| module_has_usable_variant(&t));
+                    .is_some_and(|t| module_has_usable_variant(&t, platform));
             }
             true
         })
@@ -747,7 +854,7 @@ fn prefetch_meta_wave(
     // Batch primary-repository metadata requests into `curl --parallel`
     // processes; the thread pool below then only handles leftovers (secondary
     // repos, transient retries, invalid responses).
-    prefetch_meta_batched(&to_fetch, repos, m2_cache, meta_fetched, progress)?;
+    prefetch_meta_batched(&to_fetch, repos, m2_cache, meta_fetched, progress, platform)?;
 
     let next_idx = AtomicUsize::new(0);
     let workers = to_fetch.len().min(cpu_worker_count(META_WORKERS));
@@ -773,6 +880,7 @@ fn prefetch_meta_wave(
                     m2_cache,
                     meta_fetched,
                     progress,
+                    platform,
                     0,
                 ) {
                     if let Ok(mut g) = first_err.lock() {
@@ -802,6 +910,7 @@ fn prefetch_one_meta(
     m2_cache: &Path,
     meta_fetched: &AtomicUsize,
     progress: Option<&Arc<Mutex<String>>>,
+    platform: VariantPlatform,
     depth: usize,
 ) -> Result<(), String> {
     if depth > 4 {
@@ -816,7 +925,7 @@ fn prefetch_one_meta(
 
     if module_cache.is_file() {
         if let Ok(text) = fs::read_to_string(&module_cache) {
-            if let Some((ag, am, av)) = extract_redirect_target(&text) {
+            if let Some((ag, am, av)) = extract_redirect_target(&text, platform) {
                 return prefetch_one_meta(
                     &ag,
                     &am,
@@ -825,10 +934,11 @@ fn prefetch_one_meta(
                     m2_cache,
                     meta_fetched,
                     progress,
+                    platform,
                     depth + 1,
                 );
             }
-            if module_has_usable_variant(&text) || pom_cache.is_file() {
+            if module_has_usable_variant(&text, platform) || pom_cache.is_file() {
                 return Ok(());
             }
         }
@@ -852,7 +962,7 @@ fn prefetch_one_meta(
                     if let Ok(repo_file) = m2_join(m2_cache, &format!("{module_rel}.repo")) {
                         let _ = write_cached(&repo_file, repo);
                     }
-                    if let Some((ag, am, av)) = extract_redirect_target(&body) {
+                    if let Some((ag, am, av)) = extract_redirect_target(&body, platform) {
                         return prefetch_one_meta(
                             &ag,
                             &am,
@@ -861,10 +971,11 @@ fn prefetch_one_meta(
                             m2_cache,
                             meta_fetched,
                             progress,
+                            platform,
                             depth + 1,
                         );
                     }
-                    if module_has_usable_variant(&body) {
+                    if module_has_usable_variant(&body, platform) {
                         return Ok(());
                     }
                     // Module exists (e.g. KMP metadata like kotlin-stdlib-common) without a
@@ -901,20 +1012,23 @@ fn prefetch_one_meta(
     Ok(())
 }
 
-fn module_has_usable_variant(module_json: &str) -> bool {
+fn module_has_usable_variant(module_json: &str, platform: VariantPlatform) -> bool {
     let Ok(doc) = parse_json(module_json) else {
         return false;
     };
     let Some(variants) = doc.get("variants").and_then(|v| v.as_array()) else {
         return false;
     };
-    select_android_runtime_variant(variants).is_some()
+    select_runtime_variant(variants, platform).is_some()
 }
 
-fn extract_redirect_target(module_json: &str) -> Option<(String, String, String)> {
+fn extract_redirect_target(
+    module_json: &str,
+    platform: VariantPlatform,
+) -> Option<(String, String, String)> {
     let doc = parse_json(module_json).ok()?;
     let variants = doc.get("variants")?.as_array()?;
-    let variant = select_android_runtime_variant(variants)?;
+    let variant = select_runtime_variant(variants, platform)?;
     let avail = variant.get("available-at")?;
     let ag = avail.get_str("group")?.to_string();
     let am = avail.get_str("module")?.to_string();
@@ -1059,6 +1173,7 @@ struct ResolveCtx<'a> {
     offline: bool,
     meta_fetched: &'a AtomicUsize,
     progress: Option<&'a Arc<Mutex<String>>>,
+    platform: VariantPlatform,
 }
 
 fn fetch_artifact_meta(
@@ -1090,6 +1205,7 @@ fn fetch_artifact_meta(
             ctx.m2_cache,
             ctx.meta_fetched,
             ctx.progress,
+            ctx.platform,
             redirect_depth,
         )?;
     }
@@ -1121,7 +1237,7 @@ fn fetch_artifact_meta(
             format!("failed to parse .module for {group}:{artifact}:{version}: {e}")
         })?;
         if let Some(variants) = doc.get("variants").and_then(|v| v.as_array()) {
-            if let Some(variant) = select_android_runtime_variant(variants) {
+            if let Some(variant) = select_runtime_variant(variants, ctx.platform) {
                 if let Some(cs) = variant
                     .get("dependencyConstraints")
                     .and_then(|v| v.as_array())
@@ -1281,7 +1397,7 @@ fn recover_repo_for_cached(
     ordered.first().map(|r| (*r).clone())
 }
 
-fn select_android_runtime_variant(variants: &[JsonValue]) -> Option<&JsonValue> {
+fn select_runtime_variant(variants: &[JsonValue], platform: VariantPlatform) -> Option<&JsonValue> {
     let mut best: Option<(i32, &JsonValue)> = None;
     for v in variants {
         let name = v.get_str("name").unwrap_or("");
@@ -1330,17 +1446,33 @@ fn select_android_runtime_variant(variants: &[JsonValue]) -> Option<&JsonValue> 
         if cat == "library" {
             score += 20;
         }
-        if jvm_env == "android" {
-            score += 50;
-        } else if jvm_env == "standard-jvm" {
-            score += 20;
-        } else if jvm_env.is_empty() {
-            score += 10;
-        }
-        if kt_plat == "androidJvm" {
-            score += 40;
-        } else if kt_plat == "jvm" {
-            score += 10;
+        match platform {
+            VariantPlatform::Android => {
+                match jvm_env {
+                    "android" => score += 50,
+                    "standard-jvm" => score += 20,
+                    "" => score += 10,
+                    _ => {}
+                }
+                match kt_plat {
+                    "androidJvm" => score += 40,
+                    "jvm" => score += 10,
+                    _ => {}
+                }
+            }
+            VariantPlatform::HostJvm => {
+                match jvm_env {
+                    "standard-jvm" => score += 50,
+                    "android" => score += 20,
+                    "" => score += 10,
+                    _ => {}
+                }
+                match kt_plat {
+                    "jvm" => score += 40,
+                    "androidJvm" => score += 10,
+                    _ => {}
+                }
+            }
         }
         if build_type == "release" || name.contains("release") || name.contains("Release") {
             score += 15;
@@ -2159,6 +2291,17 @@ fn sidecar_suffixes_for(
         .collect()
 }
 
+/// True when a cached artifact file is absent or does not match the expected checksum.
+fn cached_artifact_needs_download(path: &Path, expected: Option<&ExpectedChecksum>) -> bool {
+    if !path.is_file() {
+        return true;
+    }
+    match expected {
+        Some(exp) => verify_expected_checksum(path, exp).is_err(),
+        None => false,
+    }
+}
+
 /// Fetches the expected checksum for `url` from the Maven `.sha256` (else
 /// `.sha1`) sidecar of the same repository. `None` when the repository does
 /// not publish one (or it cannot be fetched).
@@ -2435,15 +2578,7 @@ fn try_load_lockfile(
                 "malformed lockfile entry '{trimmed}': unsafe extension"
             ));
         }
-        let rel = format!(
-            "{}/{}/{}/{}-{}.{}",
-            group.replace('.', "/"),
-            artifact,
-            version,
-            artifact,
-            version,
-            ext
-        );
+        let rel = artifact_cache_rel_path(group, artifact, version, ext, url);
         let local_path = m2_join(m2_cache, &rel)?;
         if !local_path.is_file() {
             if let Some(leg) = legacy_m2 {
@@ -2830,7 +2965,15 @@ mod tests {
             },
         ];
         let meta_fetched = AtomicUsize::new(0);
-        prefetch_meta_wave(&wave, &repos, &m2, &meta_fetched, None).expect("prefetch");
+        prefetch_meta_wave(
+            &wave,
+            &repos,
+            &m2,
+            &meta_fetched,
+            None,
+            VariantPlatform::Android,
+        )
+        .expect("prefetch");
         assert_eq!(meta_fetched.load(Ordering::Relaxed), 4);
         assert!(m2.join("com/example/ok/1.0.0/ok-1.0.0.module").is_file());
         assert!(m2
@@ -2929,6 +3072,36 @@ mod tests {
     }
 
     #[test]
+    fn cached_artifact_checksum_validation_detects_mismatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "rbuild_cached_artifact_check_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lib.jar");
+        fs::write(&file, b"fresh-content").unwrap();
+        let good = ExpectedChecksum {
+            algo: "sha256",
+            hex: sha256_bytes(b"fresh-content"),
+        };
+        let bad = ExpectedChecksum {
+            algo: "sha256",
+            hex: sha256_bytes(b"stale-content"),
+        };
+        assert!(!cached_artifact_needs_download(&file, Some(&good)));
+        assert!(cached_artifact_needs_download(&file, Some(&bad)));
+        // No expected checksum: an existing file is trusted.
+        assert!(!cached_artifact_needs_download(&file, None));
+        // Missing file always needs download.
+        assert!(cached_artifact_needs_download(
+            &dir.join("missing.jar"),
+            None
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn compares_semantic_versions() {
         assert_eq!(
             cmp_versions("1.15.0", "1.12.0"),
@@ -2967,8 +3140,54 @@ mod tests {
         ]"#;
         let v = parse_json(gmm).expect("parse");
         let arr = v.as_array().unwrap();
-        let chosen = select_android_runtime_variant(arr).expect("chosen");
+        let chosen = select_runtime_variant(arr, VariantPlatform::Android).expect("chosen");
         assert_eq!(chosen.get_str("name"), Some("androidRuntimeElements"));
+    }
+
+    #[test]
+    fn host_jvm_preference_picks_standard_jvm_variant_and_jre_cache_name() {
+        let gmm = r#"[
+            {"name":"jreRuntimeElements","attributes":{"org.gradle.usage":"java-runtime","org.gradle.category":"library","org.gradle.jvm.environment":"standard-jvm"},"files":[{"name":"guava-33.6.0-jre.jar","url":"guava-33.6.0-jre.jar"}]},
+            {"name":"androidRuntimeElements","attributes":{"org.gradle.usage":"java-runtime","org.gradle.category":"library","org.gradle.jvm.environment":"android"},"files":[{"name":"guava-33.6.0-android.jar","url":"../33.6.0-android/guava-33.6.0-android.jar"}]}
+        ]"#;
+        let v = parse_json(gmm).expect("parse");
+        let arr = v.as_array().unwrap();
+        let android = select_runtime_variant(arr, VariantPlatform::Android).expect("android");
+        assert_eq!(android.get_str("name"), Some("androidRuntimeElements"));
+        let host = select_runtime_variant(arr, VariantPlatform::HostJvm).expect("host");
+        assert_eq!(host.get_str("name"), Some("jreRuntimeElements"));
+
+        // Cache path uses the URL file name so the jre/android jars of the same
+        // coordinate never overwrite each other.
+        assert_eq!(
+            artifact_cache_rel_path(
+                "com.google.guava",
+                "guava",
+                "33.6.0-jre",
+                "jar",
+                "https://repo.maven.apache.org/maven2/com/google/guava/guava/33.6.0-jre/../33.6.0-android/guava-33.6.0-android.jar"
+            ),
+            "com/google/guava/guava/33.6.0-jre/guava-33.6.0-android.jar"
+        );
+        assert_eq!(
+            artifact_cache_rel_path(
+                "com.google.guava",
+                "guava",
+                "33.6.0-jre",
+                "jar",
+                "https://repo.maven.apache.org/maven2/com/google/guava/guava/33.6.0-jre/guava-33.6.0-jre.jar"
+            ),
+            "com/google/guava/guava/33.6.0-jre/guava-33.6.0-jre.jar"
+        );
+        // Unsafe/empty URL names fall back to the canonical name.
+        assert_eq!(
+            artifact_cache_rel_path("com.example", "lib", "1.0", "jar", "https://example.com/"),
+            "com/example/lib/1.0/lib-1.0.jar"
+        );
+        assert_eq!(
+            artifact_cache_rel_path("com.example", "lib", "1.0", "jar", "https://example.com/.."),
+            "com/example/lib/1.0/lib-1.0.jar"
+        );
     }
 
     #[test]
@@ -3011,7 +3230,10 @@ mod tests {
                 }
             ]
         }"#;
-        assert!(!module_has_usable_variant(stdlib_common_module));
+        assert!(!module_has_usable_variant(
+            stdlib_common_module,
+            VariantPlatform::Android
+        ));
     }
 
     #[test]
@@ -3073,6 +3295,7 @@ mod tests {
             offline: true,
             meta_fetched: &meta_fetched,
             progress: None,
+            platform: VariantPlatform::Android,
         };
         let meta = fetch_artifact_meta("com.example", "demo", "1.0.0", &mut ctx, 0)
             .expect("resolve")

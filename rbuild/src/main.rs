@@ -50,7 +50,7 @@ use init::{init_project, InitOptions};
 use kt_daemon::{daemon_status, ensure_daemon_running, stop_daemon};
 use manifest::validate_manifest;
 use pipeline::{build_workspace_target, BuildOptions, BuildResult};
-use resolver::resolve_dependencies_with_excludes;
+use resolver::{resolve_dependencies_with_excludes, VariantPlatform};
 use test_runner::run_unit_tests;
 use timings::write_chrome_trace;
 use watch::snapshot_workspace;
@@ -1440,6 +1440,7 @@ fn run() -> Result<(), String> {
                 &lockfile,
                 &tc.kotlinc_fingerprint,
                 cli.offline,
+                VariantPlatform::Android,
                 None,
             )?;
             println!(

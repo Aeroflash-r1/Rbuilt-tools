@@ -6,6 +6,7 @@ Drop-in declarative plugin packs for rbuild. Each pack is a folder with an `rbui
 
 - **`build-info`** — pre/post build hooks that print the module, variant, application ID, and artifact path.
 - **`compose-m3`** — adds Jetpack Compose Material 3 dependencies (`activity-compose` + `material3`). Pair it with `compose = true` in `rbuild.toml`.
+- **`hilt`** — Dagger Hilt without Gradle/AGP: adds `hilt-android` + KSP `hilt-compiler`, enables the Hilt superclass bytecode transform, and auto-passes the Hilt KSP superclass-validation option. Works for single-module and multi-module Hilt projects (cross-module `@Module` / `@EntryPoint` aggregation is handled by KSP2).
 
 ## Enable a pack
 

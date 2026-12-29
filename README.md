@@ -50,6 +50,7 @@ rbuild update                          # install missing SDK tools and update ve
 
 - `rbuild/sample-app` — minimal Kotlin app.
 - `rbuild/samples/compose-m3-app` — Compose Material 3 app with external dependencies.
+- `rbuild/samples/hilt-app` — multi-module Dagger Hilt app (no Gradle/AGP).
 - `rbuild/samples/phone-wear-workspace` — multi-module phone + Wear OS workspace.
 
 ## Documentation

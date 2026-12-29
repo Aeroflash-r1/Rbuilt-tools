@@ -7,7 +7,7 @@ use crate::cas::CasCache;
 use crate::config::{ModuleConfig, Toolchain, WorkspaceConfig};
 use crate::json::{parse_json, JsonValue};
 use crate::ndk::{probe_ndk, NdkHostCompat, NdkProbe};
-use crate::resolver::resolve_dependencies_offline;
+use crate::resolver::resolve_dependencies_offline_for_host;
 use crate::ui::format_command_failure;
 use crate::versions::{ecosystem_versions, user_config_dir, write_file_atomic};
 
@@ -702,7 +702,7 @@ pub fn resolve_module_compiler_plugins(
 
     if !maven_coords.is_empty() {
         let lockfile = project_dir.join(format!("rbuild-plugins-{}.lock", module.name));
-        let resolved = resolve_dependencies_offline(
+        let resolved = resolve_dependencies_offline_for_host(
             &maven_coords,
             &module.repos,
             cas.root(),

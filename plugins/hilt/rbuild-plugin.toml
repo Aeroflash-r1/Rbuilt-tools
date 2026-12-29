@@ -1,0 +1,17 @@
+# Hilt plugin pack for rbuild (no Gradle/AGP required).
+# Enable in rbuild.toml with:
+#   compiler_plugins = ["hilt"]
+# When placed under <project>/plugins/hilt, the built-in "hilt" bytecode
+# transform still runs without --allow-hooks (it is a pure-Rust rewrite).
+[plugin]
+id = "hilt"
+version = "1.0.0"
+description = "Dagger Hilt support: hilt-android, KSP hilt-compiler, and the Hilt superclass bytecode transform"
+min_rbuild_version = "1.2.0"
+
+[dependencies]
+external_deps = ["com.google.dagger:hilt-android:2.61"]
+ksp_deps = ["com.google.dagger:hilt-compiler:2.61"]
+
+[bytecode]
+bytecode_transforms = ["hilt"]

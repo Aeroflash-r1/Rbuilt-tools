@@ -2,14 +2,56 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::config::{ModuleConfig, Toolchain};
-use crate::resolver::resolve_dependencies_offline;
+use crate::config::{absolutize_path, ModuleConfig, Toolchain};
+use crate::resolver::resolve_dependencies_offline_for_host;
 use crate::versions::{ecosystem_versions, jvm_heap_arg};
 
 #[allow(dead_code)]
 pub const DEFAULT_KSP2_VERSION: &str = crate::versions::DEFAULT_KSP2_VERSION;
 #[allow(dead_code)]
 pub const DEFAULT_KSP2_RUNTIME_COORD: &str = crate::versions::DEFAULT_KSP2_RUNTIME_COORD;
+
+/// Hilt KSP processor option: `AndroidEntryPointMetadata` requires the
+/// `value` of `@AndroidEntryPoint` / `@HiltAndroidApp` when this is not set.
+/// The Hilt Gradle plugin normally injects that value via an ASM transform;
+/// rbuild instead rewrites the superclass in its post-compile bytecode stage,
+/// so Hilt's KSP pass must skip the annotation-value validation.
+pub const HILT_DISABLE_SUPERCLASS_VALIDATION_KEY: &str =
+    "dagger.hilt.android.internal.disableAndroidSuperclassValidation";
+pub const HILT_DISABLE_SUPERCLASS_VALIDATION_OPT: &str =
+    "dagger.hilt.android.internal.disableAndroidSuperclassValidation=true";
+
+/// True when the module's `ksp_deps` includes the Hilt compiler, so the
+/// Hilt superclass-validation bypass option should be injected.
+pub fn module_uses_hilt_ksp(module: &ModuleConfig) -> bool {
+    module.ksp_deps.iter().any(|d| {
+        let lower = d.trim().to_ascii_lowercase();
+        lower.starts_with("com.google.dagger:hilt-compiler:")
+            || lower == "com.google.dagger:hilt-compiler"
+            || lower.starts_with("com.google.dagger:hilt-android-compiler:")
+            || lower == "com.google.dagger:hilt-android-compiler"
+    })
+}
+
+/// Builds the `-processor-options` list for KSP2: user `ksp_args` first, plus
+/// Hilt's superclass-validation bypass when `hilt-compiler` is in use and the
+/// user did not set that option explicitly.
+fn ksp_processor_options(module: &ModuleConfig) -> Vec<String> {
+    let mut opts: Vec<String> = module
+        .ksp_args
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    if module_uses_hilt_ksp(module)
+        && !module
+            .ksp_args
+            .iter()
+            .any(|(k, _)| k == HILT_DISABLE_SUPERCLASS_VALIDATION_KEY)
+    {
+        opts.push(HILT_DISABLE_SUPERCLASS_VALIDATION_OPT.to_string());
+    }
+    opts
+}
 
 pub struct KspOutputs {
     pub kotlin_dir: PathBuf,
@@ -36,7 +78,7 @@ pub struct KspRequest<'a> {
 pub fn run_ksp2(req: KspRequest<'_>) -> Result<KspOutputs, String> {
     let eco = ecosystem_versions();
     let runtime_lock = req.cache_root.join("ksp2-runtime.lock");
-    let runtime_arts = resolve_dependencies_offline(
+    let runtime_arts = resolve_dependencies_offline_for_host(
         &[eco.ksp2_runtime_coord()],
         &req.module.repos,
         req.cache_root,
@@ -47,7 +89,7 @@ pub fn run_ksp2(req: KspRequest<'_>) -> Result<KspOutputs, String> {
     let proc_lock = req
         .project_dir
         .join(format!("rbuild-ksp-{}.lock", req.module.name));
-    let proc_arts = resolve_dependencies_offline(
+    let proc_arts = resolve_dependencies_offline_for_host(
         &req.module.ksp_deps,
         &req.module.repos,
         req.cache_root,
@@ -59,22 +101,26 @@ pub fn run_ksp2(req: KspRequest<'_>) -> Result<KspOutputs, String> {
     let mut runtime_cp: Vec<String> = runtime_arts
         .iter()
         .filter(|a| a.ext == "jar")
-        .map(|a| a.local_path.display().to_string())
+        .map(|a| absolutize_path(&a.local_path).display().to_string())
         .collect();
     if runtime_cp.is_empty() {
         return Err("KSP2 runtime resolved no JARs".to_string());
     }
-    runtime_cp.push(req.toolchain.kotlin_stdlib.display().to_string());
+    runtime_cp.push(
+        absolutize_path(&req.toolchain.kotlin_stdlib)
+            .display()
+            .to_string(),
+    );
     if let Some(lib_dir) = req.toolchain.kotlin_stdlib.parent() {
         let ann = lib_dir.join("annotations-13.0.jar");
         if ann.is_file() {
-            runtime_cp.push(ann.display().to_string());
+            runtime_cp.push(absolutize_path(&ann).display().to_string());
         }
     }
     let proc_cp: Vec<String> = proc_arts
         .iter()
         .filter(|a| a.ext == "jar")
-        .map(|a| a.local_path.display().to_string())
+        .map(|a| absolutize_path(&a.local_path).display().to_string())
         .collect();
     if proc_cp.is_empty() {
         return Err(format!(
@@ -83,11 +129,16 @@ pub fn run_ksp2(req: KspRequest<'_>) -> Result<KspOutputs, String> {
         ));
     }
 
-    let kotlin_dir = req.out_base_dir.join("kotlin");
-    let java_dir = req.out_base_dir.join("java");
-    let resources_dir = req.out_base_dir.join("resources");
-    let classes_dir = req.out_base_dir.join("classes");
-    let caches_dir = req.out_base_dir.join("caches");
+    // KSP resolves generated-file paths relative to the project base dir, so every
+    // path handed to it must share the same (absolute) root even when the user
+    // invoked rbuild with a relative project path like `rbuild build samples/app`.
+    let out_base_dir = absolutize_path(req.out_base_dir);
+    let project_base_dir = absolutize_path(req.project_dir);
+    let kotlin_dir = out_base_dir.join("kotlin");
+    let java_dir = out_base_dir.join("java");
+    let resources_dir = out_base_dir.join("resources");
+    let classes_dir = out_base_dir.join("classes");
+    let caches_dir = out_base_dir.join("caches");
     for d in [
         &kotlin_dir,
         &java_dir,
@@ -100,14 +151,18 @@ pub fn run_ksp2(req: KspRequest<'_>) -> Result<KspOutputs, String> {
 
     let mut source_roots: Vec<String> = Vec::new();
     if req.module.kotlin_dir.is_dir() {
-        source_roots.push(req.module.kotlin_dir.display().to_string());
+        source_roots.push(
+            absolutize_path(&req.module.kotlin_dir)
+                .display()
+                .to_string(),
+        );
     }
     if req.module.java_dir != req.module.kotlin_dir && req.module.java_dir.is_dir() {
-        source_roots.push(req.module.java_dir.display().to_string());
+        source_roots.push(absolutize_path(&req.module.java_dir).display().to_string());
     }
     for r in req.gen_source_roots {
         if r.is_dir() {
-            source_roots.push(r.display().to_string());
+            source_roots.push(absolutize_path(r).display().to_string());
         }
     }
 
@@ -115,13 +170,13 @@ pub fn run_ksp2(req: KspRequest<'_>) -> Result<KspOutputs, String> {
         .java_source_roots
         .iter()
         .filter(|d| d.is_dir())
-        .map(|d| d.display().to_string())
+        .map(|d| absolutize_path(d).display().to_string())
         .collect();
 
     let libs: Vec<String> = req
         .classpath
         .iter()
-        .map(|p| p.display().to_string())
+        .map(|p| absolutize_path(p).display().to_string())
         .collect();
 
     let mut cmd = Command::new(&req.toolchain.java);
@@ -135,8 +190,8 @@ pub fn run_ksp2(req: KspRequest<'_>) -> Result<KspOutputs, String> {
         .arg(format!("-api-version={}", eco.ksp_api_version))
         .arg(format!("-source-roots={}", source_roots.join(":")))
         .arg(format!("-libraries={}", libs.join(":")))
-        .arg(format!("-project-base-dir={}", req.project_dir.display()))
-        .arg(format!("-output-base-dir={}", req.out_base_dir.display()))
+        .arg(format!("-project-base-dir={}", project_base_dir.display()))
+        .arg(format!("-output-base-dir={}", out_base_dir.display()))
         .arg(format!("-caches-dir={}", caches_dir.display()))
         .arg(format!("-class-output-dir={}", classes_dir.display()))
         .arg(format!("-kotlin-output-dir={}", kotlin_dir.display()))
@@ -154,15 +209,10 @@ pub fn run_ksp2(req: KspRequest<'_>) -> Result<KspOutputs, String> {
         .and_then(|p| p.parent())
         .filter(|p| p.is_dir())
     {
-        cmd.arg(format!("-jdk-home={}", jdk_home.display()));
+        cmd.arg(format!("-jdk-home={}", absolutize_path(jdk_home).display()));
     }
-    if !req.module.ksp_args.is_empty() {
-        let opts: Vec<String> = req
-            .module
-            .ksp_args
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
+    let opts = ksp_processor_options(req.module);
+    if !opts.is_empty() {
         cmd.arg(format!("-processor-options={}", opts.join(":")));
     }
     // Positional argument: colon-separated processor classpath.
@@ -267,5 +317,36 @@ mod tests {
         assert!(tag.contains("ksp2=2.3.16"));
         assert!(tag.contains("room-compiler:2.7.0"));
         assert!(tag.contains("room.schemaLocation=schemas"));
+        // Non-Hilt modules get no Hilt option injected.
+        assert_eq!(
+            ksp_processor_options(&m),
+            vec!["room.schemaLocation=schemas".to_string()]
+        );
+
+        // Hilt modules automatically get the superclass-validation bypass option.
+        let mut hm = m.clone();
+        hm.ksp_deps = vec!["com.google.dagger:hilt-compiler:2.61".to_string()];
+        hm.ksp_args = vec![];
+        assert!(module_uses_hilt_ksp(&hm));
+        assert_eq!(
+            ksp_processor_options(&hm),
+            vec![HILT_DISABLE_SUPERCLASS_VALIDATION_OPT.to_string()]
+        );
+        // Explicit user option wins (no duplicate injected).
+        hm.ksp_args = vec![(
+            HILT_DISABLE_SUPERCLASS_VALIDATION_KEY.to_string(),
+            "false".to_string(),
+        )];
+        assert_eq!(
+            ksp_processor_options(&hm),
+            vec![format!("{HILT_DISABLE_SUPERCLASS_VALIDATION_KEY}=false")]
+        );
+        // Old artifact name is also recognized; non-Hilt koordinates are not.
+        hm.ksp_deps = vec!["com.google.dagger:hilt-android-compiler:2.51".to_string()];
+        hm.ksp_args = vec![];
+        assert_eq!(
+            ksp_processor_options(&hm),
+            vec![HILT_DISABLE_SUPERCLASS_VALIDATION_OPT.to_string()]
+        );
     }
 }

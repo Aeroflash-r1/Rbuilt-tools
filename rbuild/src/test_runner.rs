@@ -9,7 +9,7 @@ use crate::cas::CasCache;
 use crate::codegen::generate_build_config;
 use crate::config::{BuildType, ModuleConfig, Toolchain, WorkspaceConfig};
 use crate::pipeline::run_kotlinc_shared;
-use crate::resolver::resolve_dependencies_offline;
+use crate::resolver::{resolve_dependencies_offline, resolve_dependencies_offline_for_host};
 use crate::workspace::resolve_build_order;
 
 const JUNIT_COORDS: &[&str] = &["junit:junit:4.13.2"];
@@ -92,7 +92,7 @@ pub fn run_unit_tests(
 
     // Resolve JUnit once into CAS cache.
     let junit_lock = cas.root().join("junit.lock");
-    let junit_arts = resolve_dependencies_offline(
+    let junit_arts = resolve_dependencies_offline_for_host(
         &JUNIT_COORDS
             .iter()
             .map(|s| (*s).to_string())

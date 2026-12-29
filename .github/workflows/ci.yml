@@ -96,6 +96,7 @@ jobs:
           cat "$RUNNER_TEMP/plugins.log"
           grep -q '\[ok\] build-info' "$RUNNER_TEMP/plugins.log"
           grep -q '\[ok\] compose-m3' "$RUNNER_TEMP/plugins.log"
+          grep -q '\[ok\] hilt' "$RUNNER_TEMP/plugins.log"
 
       - name: Verify project-local plugin hooks require --allow-hooks
         run: |
@@ -143,6 +144,17 @@ jobs:
           unzip -p "$APK" 'classes*.dex' | grep -a -q 'Ldev/rbuild/hello/MainActivity;'
           test ! -f "$NODAEMON_CACHE/worker/kt-daemon.state"
           test ! -f "$NODAEMON_CACHE/worker/d8-daemon.state"
+
+      - name: Build and verify samples/hilt-app (Hilt without Gradle)
+        run: |
+          rbuild build rbuild/samples/hilt-app --module app
+          APK="rbuild/samples/hilt-app/out/app-debug.apk"
+          test -f "$APK"
+          apksigner verify "$APK"
+          zipalign -c -P 16 -v 4 "$APK"
+          unzip -p "$APK" 'classes*.dex' | grep -a -q 'Ldev/rbuild/hilt/Hilt_HiltApp;'
+          unzip -p "$APK" 'classes*.dex' | grep -a -q 'Ldev/rbuild/hilt/Hilt_MainActivity;'
+          unzip -p "$APK" 'classes*.dex' | grep -a -q 'Ldev/rbuild/hilt/lib/LibModule;'
 
       - name: Build and verify samples/phone-wear-workspace
         run: |
@@ -258,6 +270,7 @@ jobs:
         if: always()
         run: |
           rbuild daemon stop rbuild/sample-app || true
+          rbuild daemon stop rbuild/samples/hilt-app || true
           rbuild daemon stop rbuild/samples/phone-wear-workspace || true
           rbuild daemon stop rbuild/samples/compose-m3-app || true
 
@@ -267,6 +280,7 @@ jobs:
           name: sample-apks
           path: |
             rbuild/sample-app/out/*.apk
+            rbuild/samples/hilt-app/out/*.apk
             rbuild/samples/phone-wear-workspace/out/*.apk
             rbuild/samples/compose-m3-app/out/*.apk
 

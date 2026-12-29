@@ -7,3 +7,5 @@
 *-mapping.txt
 last-error.log
 debug.keystore
+rbuild-ksp-*.lock
+rbuild-plugins-*.lock

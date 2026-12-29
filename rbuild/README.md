@@ -9,6 +9,14 @@ pkg install -y git
 git clone https://github.com/Aeroflash-r1/Rbuilt-tools.git && cd Rbuilt-tools/rbuild && ./scripts/install-termux.sh
 ```
 
+Or use a prebuilt binary from [Releases](https://github.com/Aeroflash-r1/Rbuilt-tools/releases) (no Rust needed):
+
+```bash
+pkg install -y curl
+curl -fsSLO https://github.com/Aeroflash-r1/Rbuilt-tools/releases/latest/download/rbuild-aarch64-musl
+install -m 755 rbuild-aarch64-musl "$PREFIX/bin/rbuild"
+```
+
 Point `ANDROID_SDK_ROOT` to your Android SDK (`platforms/android-*` + `build-tools/*` containing `d8.jar` & `apksigner.jar`):
 
 ```bash

@@ -18,6 +18,14 @@ cd Rbuilt-tools/rbuild
 ./scripts/install-termux.sh
 ```
 
+Or install a prebuilt binary from the [Releases](https://github.com/Aeroflash-r1/Rbuilt-tools/releases) page (no Rust toolchain needed):
+
+```bash
+pkg install -y curl
+curl -fsSLO https://github.com/Aeroflash-r1/Rbuilt-tools/releases/latest/download/rbuild-aarch64-musl
+install -m 755 rbuild-aarch64-musl "$PREFIX/bin/rbuild"
+```
+
 Point rbuild at your Android SDK, then check the toolchain:
 
 ```bash

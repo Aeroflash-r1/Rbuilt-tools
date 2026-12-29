@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.1.0)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & publish release binaries
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then TAG="${GITHUB_REF_NAME}"; fi
+          case "$TAG" in
+            v*) ;;
+            *) TAG="v$TAG" ;;
+          esac
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Releasing $TAG (version $VERSION)"
+
+      - name: Install cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Set up Rust toolchain (musl targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl,x86_64-unknown-linux-musl
+
+      - name: Build static musl binaries
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: gcc
+        run: |
+          cargo build --release --manifest-path rbuild/Cargo.toml --target aarch64-unknown-linux-musl
+          cargo build --release --manifest-path rbuild/Cargo.toml --target x86_64-unknown-linux-musl
+
+      - name: Verify binaries are statically linked
+        run: |
+          for target in aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+            bin="rbuild/target/$target/release/rbuild"
+            file "$bin"
+            ls -lh "$bin"
+            if readelf -l "$bin" | grep -q INTERP; then
+              echo "error: $bin is not statically linked" >&2
+              exit 1
+            fi
+          done
+
+      - name: Package release archives
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf dist && mkdir -p dist
+          for target in aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+            bin="rbuild/target/$target/release/rbuild"
+            pkg="rbuild-${VERSION}-${target}"
+            stage="dist/$pkg"
+            mkdir -p "$stage"
+            cp "$bin" "$stage/rbuild"
+            chmod 755 "$stage/rbuild"
+            cp LICENSE README.md "$stage/"
+            cp rbuild/scripts/install-termux.sh "$stage/install-termux.sh"
+            chmod 755 "$stage/install-termux.sh"
+            tar -C dist -czf "dist/$pkg.tar.gz" "$pkg"
+          done
+          cp rbuild/target/aarch64-unknown-linux-musl/release/rbuild dist/rbuild-aarch64-musl
+          chmod 755 dist/rbuild-aarch64-musl
+          (cd dist && sha256sum *.tar.gz rbuild-aarch64-musl > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS dist/rbuild-aarch64-musl \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS dist/rbuild-aarch64-musl \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "rbuild $TAG" \
+              --generate-notes
+          fi

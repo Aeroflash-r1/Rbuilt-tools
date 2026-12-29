@@ -47,6 +47,7 @@ use config::{
 use d8_batch::{d8_daemon_status, ensure_d8_daemon_running, stop_d8_daemon};
 use gradle_import::{import_gradle_project, import_warning_changes_apk};
 use init::{init_project, InitOptions};
+use ksp::{ksp_daemon_status, stop_ksp_daemon};
 use kt_daemon::{daemon_status, ensure_daemon_running, stop_daemon};
 use manifest::validate_manifest;
 use pipeline::{build_workspace_target, BuildOptions, BuildResult};
@@ -175,7 +176,7 @@ fn print_usage() {
         (
             "daemon",
             "<start|status|stop>",
-            "Manage warm Kotlin & D8 JVM daemons",
+            "Manage warm Kotlin, D8 & KSP JVM daemons",
         ),
         (
             "doctor",
@@ -1233,11 +1234,25 @@ fn run() -> Result<(), String> {
                         ),
                         None => println!("{} D8 daemon stopped", st.tag_muted("OFF")),
                     }
+                    match ksp_daemon_status(&cache_root) {
+                        Some(kst) => println!(
+                            "{} KSP daemon running    {}",
+                            st.tag_pass("ON"),
+                            st.dim(&format!(
+                                "(pid={}, port={}, proto={})",
+                                kst.pid,
+                                kst.port,
+                                if kst.proto_ok { "8" } else { "?" }
+                            ))
+                        ),
+                        None => println!("{} KSP daemon stopped", st.tag_muted("OFF")),
+                    }
                     Ok(())
                 }
                 "stop" => {
                     let kt = stop_daemon(&cache_root)?;
                     let d8 = stop_d8_daemon(&cache_root)?;
+                    let ksp = stop_ksp_daemon(&cache_root)?;
                     if kt {
                         println!("{} Kotlin daemon stopped", st.ok("✓"));
                     } else {
@@ -1247,6 +1262,11 @@ fn run() -> Result<(), String> {
                         println!("{} D8 daemon stopped", st.ok("✓"));
                     } else {
                         println!("{} D8 daemon was not running", st.dim("·"));
+                    }
+                    if ksp {
+                        println!("{} KSP daemon stopped", st.ok("✓"));
+                    } else {
+                        println!("{} KSP daemon was not running", st.dim("·"));
                     }
                     Ok(())
                 }

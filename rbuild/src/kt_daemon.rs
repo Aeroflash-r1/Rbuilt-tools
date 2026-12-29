@@ -5,7 +5,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::cas::sha256_bytes;
 use crate::config::{absolutize_path, Toolchain};
@@ -786,57 +786,6 @@ fn read_state(cache_root: &Path) -> Option<DaemonState> {
     })
 }
 
-fn token_eq_constant_time(a: &str, b: &str) -> bool {
-    let a = a.as_bytes();
-    let b = b.as_bytes();
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for i in 0..a.len() {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
-}
-
-fn generate_token() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    let mut seed = Vec::with_capacity(128);
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        let mut buf = [0u8; 32];
-        if f.read_exact(&mut buf).is_ok() {
-            seed.extend_from_slice(&buf);
-        }
-    }
-    // Additional entropy sources strengthen the fallback when /dev/urandom is
-    // unavailable (e.g. restricted containers / sandboxes).
-    if seed.is_empty() {
-        if let Ok(uuid) = fs::read_to_string("/proc/sys/kernel/random/uuid") {
-            seed.extend_from_slice(uuid.trim().as_bytes());
-        }
-        if let Ok(mut f) = fs::File::open("/dev/random") {
-            let mut buf = [0u8; 16];
-            if f.read_exact(&mut buf).is_ok() {
-                seed.extend_from_slice(&buf);
-            }
-        }
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    seed.extend_from_slice(&nanos.to_le_bytes());
-    let stack_marker = 0u8;
-    let stack_addr = &stack_marker as *const u8 as usize;
-    seed.extend_from_slice(&stack_addr.to_le_bytes());
-    seed.extend_from_slice(&std::process::id().to_le_bytes());
-    seed.extend_from_slice(format!("{:?}", thread::current().id()).as_bytes());
-    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-    hasher.write(&seed);
-    seed.extend_from_slice(&hasher.finish().to_le_bytes());
-    sha256_bytes(&seed)[..32].to_string()
-}
-
 /// Cache keys for the two independently-compiled Kotlin daemon pieces.
 /// `RbuildKtDaemon.java` is keyed by the Kotlin version + core source, while
 /// `RbuildKtIncrementalRunner.java` is keyed solely by its own source, so
@@ -1032,7 +981,7 @@ pub fn ensure_daemon_running(
         .try_clone()
         .map_err(|e| format!("failed to clone log handle: {e}"))?;
 
-    let token = generate_token();
+    let token = crate::cas::generate_daemon_token();
     let mut cp_parts = vec![compiler_jar.display().to_string()];
     cp_parts.extend(compiled_daemon.classpath_entries());
     let cp = cp_parts.join(":");
@@ -1068,7 +1017,7 @@ pub fn ensure_daemon_running(
     let mut poll_ms = 20u64;
     while Instant::now() < deadline {
         if let Some(st) = daemon_status(cache_root) {
-            if token_eq_constant_time(&st.token, &token) {
+            if crate::cas::daemon_token_eq(&st.token, &token) {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;

@@ -1,10 +1,17 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use crate::cas::{daemon_token_eq, generate_daemon_token, sha256_bytes};
 use crate::config::{absolutize_path, ModuleConfig, Toolchain};
 use crate::resolver::resolve_dependencies_offline_for_host;
-use crate::versions::{ecosystem_versions, jvm_heap_arg};
+use crate::versions::{
+    daemon_idle_secs, ecosystem_versions, jvm_gc_args, jvm_heap_arg_for, JvmHeapProfile,
+};
 
 #[allow(dead_code)]
 pub const DEFAULT_KSP2_VERSION: &str = crate::versions::DEFAULT_KSP2_VERSION;
@@ -70,11 +77,518 @@ pub struct KspRequest<'a> {
     pub cache_root: &'a Path,
     pub toolchain: &'a Toolchain,
     pub offline: bool,
+    pub use_daemon: bool,
 }
 
-/// Runs official standalone KSP2 (`com.google.devtools.ksp.cmdline.KSPJvmMain`)
-/// for a module declaring `ksp_deps`, resolving both the KSP2 Analysis API engine
-/// and the user's symbol processor artifacts via `rbuild`'s own resolver.
+const KSP_DAEMON_JAVA: &str = r#"
+import com.google.devtools.ksp.impl.KotlinSymbolProcessing;
+import com.google.devtools.ksp.processing.KSPConfig;
+import com.google.devtools.ksp.processing.KspGradleLogger;
+import com.google.devtools.ksp.processing.SymbolProcessorProvider;
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.ServiceLoader;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import kotlin.Pair;
+
+public class RbuildKspDaemon {
+    private static final Object KSP_LOCK = new Object();
+
+    private static boolean tokenEquals(String expected, String actual) {
+        if (expected == null || actual == null) return false;
+        return java.security.MessageDigest.isEqual(
+            expected.getBytes(StandardCharsets.UTF_8),
+            actual.getBytes(StandardCharsets.UTF_8));
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length < 3) {
+            System.err.println("usage: RbuildKspDaemon <stateFile> <fingerprint> <idleSecs>");
+            System.exit(2);
+        }
+        Path stateFile = Paths.get(args[0]);
+        String fingerprint = args[1];
+        long idleMillis = Long.parseLong(args[2]) * 1000L;
+        // Auth token arrives on stdin so it never appears in argv / /proc/<pid>/cmdline.
+        String tokenLine = new BufferedReader(
+            new InputStreamReader(System.in, StandardCharsets.UTF_8)).readLine();
+        if (tokenLine == null || tokenLine.trim().isEmpty()) {
+            System.err.println("RbuildKspDaemon: missing auth token on stdin");
+            System.exit(2);
+        }
+        final String token = tokenLine.trim();
+
+        ServerSocket server = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+        server.setSoTimeout(2000);
+        int port = server.getLocalPort();
+        long pid = ProcessHandle.current().pid();
+
+        if (stateFile.getParent() != null) {
+            Files.createDirectories(stateFile.getParent());
+        }
+        String state = port + "\n" + pid + "\n" + token + "\n" + fingerprint + "\nproto=8\n";
+        Path stateTmp = stateFile.resolveSibling(stateFile.getFileName().toString() + ".tmp." + pid);
+        Files.deleteIfExists(stateTmp);
+        try {
+            Files.createFile(stateTmp, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
+        } catch (UnsupportedOperationException e) {
+            Files.createFile(stateTmp);
+        }
+        try {
+            Files.setPosixFilePermissions(
+                stateTmp,
+                java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")
+            );
+        } catch (Throwable ignored) {}
+        Files.writeString(stateTmp, state, StandardCharsets.UTF_8,
+            StandardOpenOption.TRUNCATE_EXISTING,
+            StandardOpenOption.WRITE);
+        try {
+            Files.move(stateTmp, stateFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (Throwable e) {
+            try {
+                Files.move(stateTmp, stateFile, StandardCopyOption.REPLACE_EXISTING);
+            } catch (Throwable e2) {
+                Files.deleteIfExists(stateTmp);
+                throw e2;
+            }
+        }
+
+        AtomicBoolean running = new AtomicBoolean(true);
+        AtomicLong lastActive = new AtomicLong(System.currentTimeMillis());
+        AtomicInteger active = new AtomicInteger(0);
+        ThreadPoolExecutor connPool = new ThreadPoolExecutor(
+            2, 8, 60L, TimeUnit.SECONDS, new SynchronousQueue<Runnable>());
+
+        try {
+            while (running.get()) {
+                if (active.get() == 0 && System.currentTimeMillis() - lastActive.get() > idleMillis) {
+                    break;
+                }
+                Socket sock;
+                try {
+                    sock = server.accept();
+                } catch (SocketTimeoutException e) {
+                    continue;
+                }
+                lastActive.set(System.currentTimeMillis());
+                final Socket client = sock;
+                active.incrementAndGet();
+                Runnable worker = () -> {
+                    try (Socket s = client) {
+                        s.setSoTimeout(900_000);
+                        BufferedReader br = new BufferedReader(
+                            new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+                        OutputStream out = s.getOutputStream();
+
+                        String reqToken = br.readLine();
+                        if (!tokenEquals(token, reqToken)) {
+                            out.write("ERR\nunauthorized\n".getBytes(StandardCharsets.UTF_8));
+                            out.flush();
+                            return;
+                        }
+                        String cmd = br.readLine();
+                        if ("PING".equals(cmd)) {
+                            out.write(("OK\n" + pid + "\n").getBytes(StandardCharsets.UTF_8));
+                            out.flush();
+                        } else if ("STOP".equals(cmd)) {
+                            out.write("OK\n".getBytes(StandardCharsets.UTF_8));
+                            out.flush();
+                            running.set(false);
+                        } else if ("RUN".equals(cmd)) {
+                            int argc = Integer.parseInt(br.readLine().trim());
+                            String[] kspArgs = new String[argc];
+                            for (int i = 0; i < argc; i++) {
+                                kspArgs[i] = br.readLine();
+                            }
+                            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+                            int code;
+                            synchronized (KSP_LOCK) {
+                                PrintStream oldOut = System.out;
+                                PrintStream oldErr = System.err;
+                                PrintStream ps = new PrintStream(buf, true, StandardCharsets.UTF_8);
+                                System.setOut(ps);
+                                System.setErr(ps);
+                                URLClassLoader cl = null;
+                                try {
+                                    Pair<com.google.devtools.ksp.processing.KSPJvmConfig, List<String>> parsed =
+                                        com.google.devtools.ksp.processing.KspJvmArgParserKt.kspJvmArgParser(kspArgs);
+                                    KSPConfig cfg = parsed.getFirst();
+                                    List<String> procCp = parsed.getSecond();
+                                    List<URL> urls = new ArrayList<>();
+                                    for (String p : procCp) {
+                                        urls.add(new File(p).toURI().toURL());
+                                    }
+                                    cl = new URLClassLoader(urls.toArray(new URL[0]));
+                                    List<SymbolProcessorProvider> providers = new ArrayList<>();
+                                    for (SymbolProcessorProvider p : ServiceLoader.load(SymbolProcessorProvider.class, cl)) {
+                                        providers.add(p);
+                                    }
+                                    KspGradleLogger logger = new KspGradleLogger(3);
+                                    KotlinSymbolProcessing ksp = new KotlinSymbolProcessing(cfg, providers, logger);
+                                    code = ksp.execute().getCode();
+                                } catch (Throwable t) {
+                                    t.printStackTrace(ps);
+                                    code = KotlinSymbolProcessing.ExitCode.PROCESSING_ERROR.getCode();
+                                } finally {
+                                    if (cl != null) {
+                                        try { cl.close(); } catch (Throwable ignored) {}
+                                    }
+                                    ps.flush();
+                                    System.setOut(oldOut);
+                                    System.setErr(oldErr);
+                                }
+                            }
+                            byte[] payload = buf.toByteArray();
+                            String header = "RESULT\n" + code + "\n" + payload.length + "\n";
+                            out.write(header.getBytes(StandardCharsets.UTF_8));
+                            out.write(payload);
+                            out.flush();
+                        } else {
+                            out.write("ERR\nunknown command\n".getBytes(StandardCharsets.UTF_8));
+                            out.flush();
+                        }
+                    } catch (Throwable t) {
+                        // Broken client connection: ignore.
+                    } finally {
+                        active.decrementAndGet();
+                        lastActive.set(System.currentTimeMillis());
+                    }
+                };
+                try {
+                    connPool.execute(worker);
+                } catch (RejectedExecutionException e) {
+                    try { client.close(); } catch (Throwable ignored) {}
+                    active.decrementAndGet();
+                }
+            }
+        } finally {
+            connPool.shutdownNow();
+            try { server.close(); } catch (Throwable ignored) {}
+            try { Files.deleteIfExists(stateFile); } catch (Throwable ignored) {}
+        }
+        // KSP's embedded IntelliJ Application creates non-daemon pooled threads,
+        // so returning from main() would leave the daemon JVM alive after STOP
+        // or idle timeout. Exit explicitly now that cleanup has completed.
+        System.exit(0);
+    }
+}
+"#;
+
+#[derive(Debug, Clone)]
+pub struct KspDaemonState {
+    pub port: u16,
+    pub pid: u64,
+    pub token: String,
+    pub fingerprint: String,
+    pub proto_ok: bool,
+}
+
+fn daemon_dir(cache_root: &Path) -> PathBuf {
+    cache_root.join("worker")
+}
+
+fn ksp_state_path(cache_root: &Path) -> PathBuf {
+    daemon_dir(cache_root).join("ksp-daemon.state")
+}
+
+fn ksp_daemon_fingerprint(runtime_cp: &[String]) -> String {
+    let eco = ecosystem_versions();
+    let digest = sha256_bytes(
+        format!(
+            "ksp-daemon-v1|{}|{}",
+            eco.ksp2_version,
+            runtime_cp.join(":")
+        )
+        .as_bytes(),
+    );
+    digest[..16].to_string()
+}
+
+fn read_state(cache_root: &Path) -> Option<KspDaemonState> {
+    let raw = fs::read_to_string(ksp_state_path(cache_root)).ok()?;
+    let mut lines = raw.lines();
+    let port = lines.next()?.trim().parse::<u16>().ok()?;
+    let pid = lines.next()?.trim().parse::<u64>().ok()?;
+    let token = lines.next()?.trim().to_string();
+    let fingerprint = lines.next()?.trim().to_string();
+    let proto_ok = lines.next().is_some_and(|l| l.trim() == "proto=8");
+    if token.is_empty() {
+        return None;
+    }
+    Some(KspDaemonState {
+        port,
+        pid,
+        token,
+        fingerprint,
+        proto_ok,
+    })
+}
+
+fn connect(port: u16, timeout: Duration) -> Result<TcpStream, String> {
+    let addr = ("127.0.0.1", port)
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or_else(|| "no loopback address".to_string())?;
+    TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())
+}
+
+/// Probes a running KSP daemon via its `PING` command.
+pub fn ksp_daemon_status(cache_root: &Path) -> Option<KspDaemonState> {
+    let st = read_state(cache_root)?;
+    let mut stream = connect(st.port, Duration::from_millis(1000)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    stream
+        .write_all(format!("{}\nPING\n", st.token).as_bytes())
+        .ok()?;
+    stream.flush().ok()?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).ok()?;
+    if line.trim() == "OK" {
+        Some(st)
+    } else {
+        None
+    }
+}
+
+/// Stops a running KSP daemon and removes its state file.
+pub fn stop_ksp_daemon(cache_root: &Path) -> Result<bool, String> {
+    let Some(st) = read_state(cache_root) else {
+        return Ok(false);
+    };
+    if let Ok(mut stream) = connect(st.port, Duration::from_millis(1000)) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.write_all(format!("{}\nSTOP\n", st.token).as_bytes());
+        let _ = stream.flush();
+        let mut resp = String::new();
+        let _ = BufReader::new(stream).read_line(&mut resp);
+    }
+    let sp = ksp_state_path(cache_root);
+    if sp.exists() {
+        let _ = fs::remove_file(sp);
+    }
+    Ok(true)
+}
+
+fn compile_daemon(
+    toolchain: &Toolchain,
+    runtime_cp: &[String],
+    cache_root: &Path,
+) -> Result<PathBuf, String> {
+    let key = sha256_bytes(
+        format!(
+            "ksp-daemon-class-v1|{}|{}",
+            runtime_cp.join(":"),
+            KSP_DAEMON_JAVA
+        )
+        .as_bytes(),
+    );
+    let dir = daemon_dir(cache_root).join(format!("ksp-{}", &key[..12]));
+    if dir.join("RbuildKspDaemon.class").is_file() {
+        return Ok(dir);
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    let src_file = dir.join("RbuildKspDaemon.java");
+    fs::write(&src_file, KSP_DAEMON_JAVA)
+        .map_err(|e| format!("failed to write {}: {e}", src_file.display()))?;
+    let out = Command::new(&toolchain.javac)
+        .arg("--release")
+        .arg("11")
+        .arg("-cp")
+        .arg(runtime_cp.join(":"))
+        .arg("-d")
+        .arg(&dir)
+        .arg(&src_file)
+        .output()
+        .map_err(|e| format!("failed to spawn javac for KSP daemon: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "failed to compile RbuildKspDaemon.java:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(dir)
+}
+
+/// Starts (or reuses) the warm KSP daemon. The daemon loads the KSP2 Analysis
+/// API runtime once and reuses it across modules and builds, avoiding the
+/// per-invocation JVM/classloading/JIT warmup cost.
+pub fn ensure_ksp_daemon_running(
+    toolchain: &Toolchain,
+    cache_root: &Path,
+    runtime_cp: &[String],
+) -> Result<KspDaemonState, String> {
+    let _start_lock = crate::lock::FileLock::acquire(
+        &daemon_dir(cache_root).join("ksp-daemon.start.lock"),
+        "KSP daemon startup",
+        Some(Duration::from_secs(60)),
+    )?;
+    let fingerprint = ksp_daemon_fingerprint(runtime_cp);
+    if let Some(st) = ksp_daemon_status(cache_root) {
+        if st.proto_ok && st.fingerprint == fingerprint {
+            return Ok(st);
+        }
+        let _ = stop_ksp_daemon(cache_root);
+    }
+
+    let runner_dir = compile_daemon(toolchain, runtime_cp, cache_root)?;
+    let wdir = daemon_dir(cache_root);
+    fs::create_dir_all(&wdir).map_err(|e| format!("failed to create {}: {e}", wdir.display()))?;
+    let sp = ksp_state_path(cache_root);
+    let _ = fs::remove_file(&sp);
+
+    let log_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(wdir.join("ksp-daemon.log"))
+        .map_err(|e| format!("failed to open KSP daemon log: {e}"))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| format!("failed to clone log handle: {e}"))?;
+
+    let token = generate_daemon_token();
+    let cp = format!("{}:{}", runtime_cp.join(":"), runner_dir.display());
+    let mut cmd = Command::new(&toolchain.java);
+    cmd.arg("-XX:TieredStopAtLevel=1");
+    cmd.arg(jvm_heap_arg_for(JvmHeapProfile::Kotlinc));
+    for flag in jvm_gc_args() {
+        cmd.arg(flag);
+    }
+    cmd.arg("-cp")
+        .arg(cp)
+        .arg("RbuildKspDaemon")
+        .arg(&sp)
+        .arg(&fingerprint)
+        .arg(daemon_idle_secs().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn KSP daemon: {e}"))?;
+    // Pass the auth token on stdin (never argv) and close the pipe.
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = writeln!(stdin, "{token}") {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("failed to pass auth token to KSP daemon: {e}"));
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut poll_ms = 20u64;
+    while Instant::now() < deadline {
+        if let Some(st) = ksp_daemon_status(cache_root) {
+            if daemon_token_eq(&st.token, &token) {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&sp, fs::Permissions::from_mode(0o600));
+                }
+                return Ok(st);
+            }
+        }
+        thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms * 2).min(80);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(
+        "KSP daemon did not start within 30s (check .rbuild-cache/worker/ksp-daemon.log)"
+            .to_string(),
+    )
+}
+
+fn run_ksp_in_daemon(state: &KspDaemonState, args: &[String]) -> Result<(i32, String), String> {
+    if args.iter().any(|a| a.contains('\n') || a.contains('\r')) {
+        return Err("KSP argument contains newline".to_string());
+    }
+    let mut stream = connect(state.port, Duration::from_secs(2))
+        .map_err(|e| format!("KSP daemon connect failed: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(900)))
+        .map_err(|e| e.to_string())?;
+    let mut req = String::new();
+    req.push_str(&state.token);
+    req.push_str("\nRUN\n");
+    req.push_str(&args.len().to_string());
+    req.push('\n');
+    for a in args {
+        req.push_str(a);
+        req.push('\n');
+    }
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("KSP daemon write failed: {e}"))?;
+    stream.flush().map_err(|e| e.to_string())?;
+
+    let mut reader = BufReader::new(stream);
+    let mut tag = String::new();
+    reader
+        .read_line(&mut tag)
+        .map_err(|e| format!("KSP daemon read failed: {e}"))?;
+    let tag = tag.trim();
+    if tag == "ERR" {
+        let mut msg = String::new();
+        let _ = reader.read_line(&mut msg);
+        return Err(format!("KSP daemon error: {}", msg.trim()));
+    }
+    if tag != "RESULT" {
+        return Err(format!("KSP daemon protocol error: {tag}"));
+    }
+    let mut code_line = String::new();
+    reader
+        .read_line(&mut code_line)
+        .map_err(|e| format!("KSP daemon exit code read failed: {e}"))?;
+    let code: i32 = code_line
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid exit code from KSP daemon: {code_line}"))?;
+    let mut len_line = String::new();
+    reader
+        .read_line(&mut len_line)
+        .map_err(|e| format!("KSP daemon payload length read failed: {e}"))?;
+    let len: usize = len_line
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid payload length from KSP daemon: {len_line}"))?;
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .map_err(|e| format!("KSP daemon payload read failed: {e}"))?;
+    Ok((code, String::from_utf8_lossy(&buf).into_owned()))
+}
+
+/// Runs official KSP2 for a module declaring `ksp_deps`, resolving both the
+/// KSP2 Analysis API engine and the user's symbol processor artifacts via
+/// `rbuild`'s own resolver. Uses the warm `RbuildKspDaemon` when enabled
+/// (`use_daemon`), falling back to one-shot `KSPJvmMain` CLI.
 pub fn run_ksp2(req: KspRequest<'_>) -> Result<KspOutputs, String> {
     let eco = ecosystem_versions();
     let runtime_lock = req.cache_root.join("ksp2-runtime.lock");
@@ -179,28 +693,24 @@ pub fn run_ksp2(req: KspRequest<'_>) -> Result<KspOutputs, String> {
         .map(|p| absolutize_path(p).display().to_string())
         .collect();
 
-    let mut cmd = Command::new(&req.toolchain.java);
-    cmd.arg(jvm_heap_arg())
-        .arg("-cp")
-        .arg(runtime_cp.join(":"))
-        .arg("com.google.devtools.ksp.cmdline.KSPJvmMain")
-        .arg(format!("-module-name={}", req.module.name))
-        .arg(format!("-jvm-target={}", req.module.effective_jvm_target()))
-        .arg(format!("-language-version={}", eco.ksp_language_version))
-        .arg(format!("-api-version={}", eco.ksp_api_version))
-        .arg(format!("-source-roots={}", source_roots.join(":")))
-        .arg(format!("-libraries={}", libs.join(":")))
-        .arg(format!("-project-base-dir={}", project_base_dir.display()))
-        .arg(format!("-output-base-dir={}", out_base_dir.display()))
-        .arg(format!("-caches-dir={}", caches_dir.display()))
-        .arg(format!("-class-output-dir={}", classes_dir.display()))
-        .arg(format!("-kotlin-output-dir={}", kotlin_dir.display()))
-        .arg(format!("-java-output-dir={}", java_dir.display()))
-        .arg(format!("-resource-output-dir={}", resources_dir.display()))
-        .arg("-incremental=false");
-
+    let mut ksp_args: Vec<String> = vec![
+        format!("-module-name={}", req.module.name),
+        format!("-jvm-target={}", req.module.effective_jvm_target()),
+        format!("-language-version={}", eco.ksp_language_version),
+        format!("-api-version={}", eco.ksp_api_version),
+        format!("-source-roots={}", source_roots.join(":")),
+        format!("-libraries={}", libs.join(":")),
+        format!("-project-base-dir={}", project_base_dir.display()),
+        format!("-output-base-dir={}", out_base_dir.display()),
+        format!("-caches-dir={}", caches_dir.display()),
+        format!("-class-output-dir={}", classes_dir.display()),
+        format!("-kotlin-output-dir={}", kotlin_dir.display()),
+        format!("-java-output-dir={}", java_dir.display()),
+        format!("-resource-output-dir={}", resources_dir.display()),
+        "-incremental=false".to_string(),
+    ];
     if !java_roots.is_empty() {
-        cmd.arg(format!("-java-source-roots={}", java_roots.join(":")));
+        ksp_args.push(format!("-java-source-roots={}", java_roots.join(":")));
     }
     if let Some(jdk_home) = req
         .toolchain
@@ -209,14 +719,56 @@ pub fn run_ksp2(req: KspRequest<'_>) -> Result<KspOutputs, String> {
         .and_then(|p| p.parent())
         .filter(|p| p.is_dir())
     {
-        cmd.arg(format!("-jdk-home={}", absolutize_path(jdk_home).display()));
+        ksp_args.push(format!("-jdk-home={}", absolutize_path(jdk_home).display()));
     }
     let opts = ksp_processor_options(req.module);
     if !opts.is_empty() {
-        cmd.arg(format!("-processor-options={}", opts.join(":")));
+        ksp_args.push(format!("-processor-options={}", opts.join(":")));
     }
     // Positional argument: colon-separated processor classpath.
-    cmd.arg(proc_cp.join(":"));
+    ksp_args.push(proc_cp.join(":"));
+
+    // Prefer the warm KSP daemon (keeps the KSP2 Analysis API runtime loaded
+    // across modules and builds); fall back to a one-shot KSP2 CLI JVM.
+    if req.use_daemon {
+        match ensure_ksp_daemon_running(req.toolchain, req.cache_root, &runtime_cp) {
+            Ok(state) => match run_ksp_in_daemon(&state, &ksp_args) {
+                Ok((0, _)) => {
+                    return Ok(KspOutputs {
+                        kotlin_dir,
+                        java_dir,
+                        resources_dir,
+                        classes_dir,
+                    });
+                }
+                Ok((code, output)) => {
+                    return Err(format!(
+                        "[ksp2 :{}] exited with code {code}\nstdout:\n{output}\nstderr:\n",
+                        req.module.name
+                    ));
+                }
+                Err(e) => {
+                    eprintln!("warning: KSP daemon request failed ({e}); falling back to KSP2 CLI");
+                }
+            },
+            Err(e) => {
+                eprintln!("warning: KSP daemon unavailable ({e}); falling back to KSP2 CLI");
+            }
+        }
+        // Clear any partial outputs before the fallback run.
+        for d in [&kotlin_dir, &java_dir, &resources_dir, &classes_dir] {
+            let _ = fs::remove_dir_all(d);
+            fs::create_dir_all(d).map_err(|e| format!("failed to create {}: {e}", d.display()))?;
+        }
+    }
+
+    let mut cmd = Command::new(&req.toolchain.java);
+    cmd.arg("-XX:TieredStopAtLevel=1")
+        .arg(jvm_heap_arg_for(JvmHeapProfile::Kotlinc))
+        .arg("-cp")
+        .arg(runtime_cp.join(":"))
+        .arg("com.google.devtools.ksp.cmdline.KSPJvmMain")
+        .args(&ksp_args);
 
     let out = cmd
         .output()
@@ -263,6 +815,81 @@ pub fn ksp_cache_tag(module: &ModuleConfig) -> String {
 mod tests {
     use super::*;
     use crate::config::{AppTarget, ModuleKind};
+
+    #[test]
+    fn daemon_protocol_roundtrip_and_newline_rejection() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || -> Result<Vec<String>, String> {
+            let (mut stream, _) = listener.accept().map_err(|e| e.to_string())?;
+            let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+            let mut lines = Vec::new();
+            for _ in 0..5 {
+                let mut line = String::new();
+                reader.read_line(&mut line).map_err(|e| e.to_string())?;
+                lines.push(line.trim().to_string());
+            }
+            stream
+                .write_all(b"RESULT\n0\n5\nhello")
+                .map_err(|e| e.to_string())?;
+            stream.flush().map_err(|e| e.to_string())?;
+            Ok(lines)
+        });
+        let state = KspDaemonState {
+            port,
+            pid: 1,
+            token: "tok".to_string(),
+            fingerprint: "fp".to_string(),
+            proto_ok: true,
+        };
+        let (code, out) = run_ksp_in_daemon(&state, &["-a=1".to_string(), "-b=2".to_string()])
+            .expect("daemon run");
+        assert_eq!(code, 0);
+        assert_eq!(out, "hello");
+        let lines = server.join().expect("join").expect("server");
+        assert_eq!(lines, vec!["tok", "RUN", "2", "-a=1", "-b=2"]);
+        // Arguments containing newlines are rejected before connecting.
+        let err = run_ksp_in_daemon(&state, &["bad\narg".to_string()]).expect_err("newline");
+        assert!(err.contains("newline"), "{err}");
+    }
+
+    #[test]
+    fn daemon_state_helpers_handle_missing_and_malformed_files() {
+        let base = std::env::temp_dir().join(format!(
+            "rbuild_ksp_daemon_state_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        assert!(ksp_daemon_status(&base).is_none());
+        assert!(!stop_ksp_daemon(&base).expect("stop on missing state"));
+        fs::create_dir_all(base.join("worker")).unwrap();
+        // Malformed / incomplete state files are ignored, never trusted.
+        fs::write(base.join("worker/ksp-daemon.state"), "not-a-port\n").unwrap();
+        assert!(ksp_daemon_status(&base).is_none());
+        fs::write(
+            base.join("worker/ksp-daemon.state"),
+            "1\n2\n\nfp\nproto=8\n",
+        )
+        .unwrap();
+        assert!(ksp_daemon_status(&base).is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn daemon_fingerprint_tracks_runtime_classpath() {
+        let a = ksp_daemon_fingerprint(&["/a.jar".to_string(), "/b.jar".to_string()]);
+        let b = ksp_daemon_fingerprint(&["/a.jar".to_string(), "/b.jar".to_string()]);
+        let c = ksp_daemon_fingerprint(&["/a.jar".to_string(), "/c.jar".to_string()]);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.len(), 16);
+    }
 
     #[test]
     fn cache_tag_includes_version_deps_and_args() {

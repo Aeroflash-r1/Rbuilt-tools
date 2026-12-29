@@ -41,6 +41,59 @@ pub fn shared_cache_dir() -> PathBuf {
     )
 }
 
+/// Generates a 32-hex-char auth token for the local build daemons.
+/// Mixes `/dev/urandom` with several fallback entropy sources so a fresh
+/// token is produced even in restricted sandboxes.
+pub fn generate_daemon_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut seed = Vec::with_capacity(128);
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let mut buf = [0u8; 32];
+        if f.read_exact(&mut buf).is_ok() {
+            seed.extend_from_slice(&buf);
+        }
+    }
+    if seed.is_empty() {
+        if let Ok(uuid) = std::fs::read_to_string("/proc/sys/kernel/random/uuid") {
+            seed.extend_from_slice(uuid.trim().as_bytes());
+        }
+        if let Ok(mut f) = std::fs::File::open("/dev/random") {
+            let mut buf = [0u8; 16];
+            if f.read_exact(&mut buf).is_ok() {
+                seed.extend_from_slice(&buf);
+            }
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    seed.extend_from_slice(&nanos.to_le_bytes());
+    let stack_marker = 0u8;
+    let stack_addr = &stack_marker as *const u8 as usize;
+    seed.extend_from_slice(&stack_addr.to_le_bytes());
+    seed.extend_from_slice(&std::process::id().to_le_bytes());
+    seed.extend_from_slice(format!("{:?}", thread::current().id()).as_bytes());
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write(&seed);
+    seed.extend_from_slice(&hasher.finish().to_le_bytes());
+    sha256_bytes(&seed)[..32].to_string()
+}
+
+/// Length-checked constant-time-ish string comparison for daemon tokens.
+pub fn daemon_token_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 /// FIPS 180-4 SHA-256 initial hash constants.
 const H0: [u32; 8] = [
     0x6a09_e667,
@@ -1475,5 +1528,20 @@ mod tests {
         // Under the cap: no-op.
         assert_eq!(prune_actions_dir(&actions, 10_000).expect("prune noop"), 0);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn daemon_token_generation_and_constant_time_compare() {
+        let t1 = generate_daemon_token();
+        let t2 = generate_daemon_token();
+        assert_eq!(t1.len(), 32);
+        assert_eq!(t2.len(), 32);
+        assert_ne!(t1, t2);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(daemon_token_eq(&t1, &t1));
+        assert!(!daemon_token_eq(&t1, &t2));
+        assert!(!daemon_token_eq(&t1, &t1[..31]));
+        assert!(!daemon_token_eq("", &t1));
+        assert!(daemon_token_eq("", ""));
     }
 }

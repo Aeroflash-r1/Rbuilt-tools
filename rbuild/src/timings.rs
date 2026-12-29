@@ -23,7 +23,7 @@ pub fn categorize_stage(label: &str) -> &'static str {
         "dependency resolution"
     } else if l.starts_with("unpack aars") {
         "AAR extraction"
-    } else if l.starts_with("kotlinc") {
+    } else if l.starts_with("kotlinc") || l.starts_with("ksp") {
         "Kotlin compilation"
     } else if l.starts_with("r8 shrink") || l.starts_with("d8 ") {
         "D8/R8"
@@ -172,6 +172,7 @@ pub fn render_profile_lines(res: &BuildResult, cas_root: &Path) -> Vec<String> {
     for (label, state_name) in [
         ("Kotlin daemon", "kt-daemon.state"),
         ("D8 daemon", "d8-daemon.state"),
+        ("KSP daemon", "ksp-daemon.state"),
     ] {
         if let Some(pid) = read_daemon_pid(cas_root, state_name) {
             if let Some((rss, hwm)) = read_mem_kb(&pid.to_string()) {
@@ -326,6 +327,10 @@ mod tests {
         assert_eq!(categorize_stage("resolve (1 aar)"), "dependency resolution");
         assert_eq!(categorize_stage("unpack AARs (3)"), "AAR extraction");
         assert_eq!(categorize_stage("kotlinc :app"), "Kotlin compilation");
+        assert_eq!(
+            categorize_stage("ksp :app (2 kt, 0 java)"),
+            "Kotlin compilation"
+        );
         assert_eq!(categorize_stage("d8 app (5 classes)"), "D8/R8");
         assert_eq!(categorize_stage("r8 shrink (1 pro rules)"), "D8/R8");
         assert_eq!(

@@ -3,10 +3,10 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::aab::assemble_aab;
 use crate::aar::extract_aar;
@@ -39,7 +39,7 @@ use crate::plugins::{
 };
 use crate::resolver::{resolve_dependencies_with_excludes_require, VariantPlatform};
 use crate::ui::{fmt_bytes, format_command_failure, LiveProgress};
-use crate::versions::{cpu_worker_count, jvm_heap_arg_for, JvmHeapProfile};
+use crate::versions::{cpu_worker_count, detect_total_ram_mb, jvm_heap_arg_for, JvmHeapProfile};
 use crate::view_binding::{classpath_has_androidx_viewbinding, generate_view_bindings};
 use crate::workspace::{resolve_build_order, validate_workspace_policies};
 use crate::zip_append::append_files_to_apk_with_level;
@@ -1414,6 +1414,391 @@ fn gate_config_exec_surfaces(
     (gated, warnings)
 }
 
+/// Result of the backgroundable `d8 libs` stage.
+struct LibDexOutcome {
+    all_jars_for_dex: Vec<PathBuf>,
+    lib_dex_dirs: Vec<PathBuf>,
+    lib_dex_keys: Vec<String>,
+    stage: StageReport,
+}
+
+/// Join handle for the `d8 libs` stage when it is overlapped with the Kotlin
+/// compilation stages. Dropping the handle cancels the worker and joins it so
+/// early build errors never leak a writer into the work/cache directories.
+struct BackgroundDex {
+    handle: Option<thread::JoinHandle<Result<LibDexOutcome, String>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl BackgroundDex {
+    fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_some_and(|h| h.is_finished())
+    }
+
+    fn join(mut self) -> Result<LibDexOutcome, String> {
+        let Some(handle) = self.handle.take() else {
+            return Err("background d8 libs job missing".to_string());
+        };
+        match handle.join() {
+            Ok(res) => res,
+            Err(_) => Err("d8 libs worker panicked".to_string()),
+        }
+    }
+}
+
+impl Drop for BackgroundDex {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.cancel.store(true, Ordering::Relaxed);
+            if cfg!(test) {
+                // Unit tests clean up temporary directories right after a
+                // build returns, so wait for the worker deterministically.
+                let _ = handle.join();
+            }
+            // In production, an early build error detaches the worker: it
+            // checks the cancel flag before starting new work or publishing
+            // cache entries, and writes only to a per-invocation directory.
+        }
+    }
+}
+
+/// Whether independent stages (D8 library dexing + Kotlin compilation) may run
+/// concurrently. Enabled by default on hosts with at least 4 GB RAM; override
+/// with `RBUILD_PARALLEL_STAGES=1` or `RBUILD_PARALLEL_STAGES=0`.
+fn parse_parallel_stages_flag(v: &str) -> Option<bool> {
+    let t = v.trim();
+    if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("no") {
+        return Some(false);
+    }
+    if t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes") {
+        return Some(true);
+    }
+    None
+}
+
+fn parallel_stages_enabled() -> bool {
+    if let Ok(v) = std::env::var("RBUILD_PARALLEL_STAGES") {
+        if let Some(flag) = parse_parallel_stages_flag(&v) {
+            return flag;
+        }
+    }
+    detect_total_ram_mb().is_none_or(|mb| mb >= 4096)
+}
+
+/// Dexes all library JARs (external deps, compiler-plugin runtime JARs, and the
+/// Kotlin stdlib) into per-batch DEX directories, reusing the shared action
+/// cache. Pure with respect to UI state so it can run concurrently with the
+/// Kotlin compilation stages.
+#[allow(clippy::too_many_arguments)]
+fn dex_library_jars(
+    dep_jars: &[PathBuf],
+    extra_runtime_jars: &[PathBuf],
+    known_jar_sha: &HashMap<PathBuf, String>,
+    toolchain: &Toolchain,
+    cas: &CasCache,
+    lib_dex_root: &Path,
+    work_dir: &Path,
+    min_sdk: u32,
+    build_type: BuildType,
+    use_daemon: bool,
+    mut detail: Option<Arc<Mutex<String>>>,
+    cancel: &AtomicBool,
+) -> Result<LibDexOutcome, String> {
+    let t_lib = Instant::now();
+    let mut all_jars_for_dex = dep_jars.to_vec();
+    all_jars_for_dex.extend(extra_runtime_jars.iter().cloned());
+    all_jars_for_dex.push(toolchain.kotlin_stdlib.clone());
+
+    let total_jars = all_jars_for_dex.len();
+    let mut lib_dex_dirs: Vec<PathBuf> = Vec::with_capacity(total_jars);
+    let mut lib_dex_keys: Vec<String> = Vec::with_capacity(total_jars);
+    let mut uncached_items: Vec<D8JarItem> = Vec::new();
+    let mut cached_jars = 0usize;
+    let set_detail = |detail: &mut Option<Arc<Mutex<String>>>, msg: String| {
+        if let Some(d) = detail {
+            if let Ok(mut guard) = d.lock() {
+                *guard = msg;
+            }
+        }
+    };
+    set_detail(&mut detail, format!("0/{total_jars} jars"));
+    if cancel.load(Ordering::Relaxed) {
+        return Err("d8 library dexing cancelled".to_string());
+    }
+    let unhashed: Vec<(usize, PathBuf)> = all_jars_for_dex
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| (!known_jar_sha.contains_key(p)).then_some((i, p.clone())))
+        .collect();
+    let mut computed_shas: HashMap<usize, String> = HashMap::new();
+    if !unhashed.is_empty() {
+        let workers = cpu_worker_count(8).min(unhashed.len());
+        let cursor = AtomicUsize::new(0);
+        let hash_results: Vec<Result<Vec<(usize, String)>, String>> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let cursor = &cursor;
+                let unhashed = &unhashed;
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                        if pos >= unhashed.len() {
+                            break;
+                        }
+                        let (idx, ref p) = unhashed[pos];
+                        local.push((idx, sha256_file(p)?));
+                    }
+                    Ok::<_, String>(local)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("jar hash worker panicked".to_string()))
+                })
+                .collect()
+        });
+        for res in hash_results {
+            for (idx, sha) in res? {
+                computed_shas.insert(idx, sha);
+            }
+        }
+    }
+    let shared_dex_cas =
+        CasCache::new(shared_cache_dir(), cas.is_enabled()).with_remote(cas.remote_config());
+    let check_shared_then_local = |key: &str, dest: &Path| -> Result<bool, String> {
+        if shared_dex_cas.restore_dir(key, dest)? {
+            return Ok(true);
+        }
+        if shared_dex_cas.root() != cas.root() && cas.restore_dir(key, dest)? {
+            let _ = shared_dex_cas.store_dir(key, dest);
+            return Ok(true);
+        }
+        Ok(false)
+    };
+    for (idx, jar_path) in all_jars_for_dex.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("d8 library dexing cancelled".to_string());
+        }
+        let jar_sha = match known_jar_sha.get(jar_path) {
+            Some(s) => s.clone(),
+            None => computed_shas[&idx].clone(),
+        };
+        let single_item = D8JarItem {
+            jar_path: jar_path.clone(),
+            jar_sha: jar_sha.clone(),
+            size_bytes: fs::metadata(jar_path)
+                .map_err(|e| format!("failed to stat {}: {e}", jar_path.display()))?
+                .len(),
+        };
+        let single_key = d8_batch_cache_key(
+            &toolchain.build_tools_version,
+            build_type,
+            min_sdk,
+            std::slice::from_ref(&single_item),
+        );
+        let single_dest = lib_dex_root.join(&jar_sha[..16]);
+        if check_shared_then_local(&single_key, &single_dest)? {
+            lib_dex_dirs.push(single_dest);
+            lib_dex_keys.push(single_key);
+            cached_jars += 1;
+            set_detail(&mut detail, format!("{cached_jars}/{total_jars} jars"));
+        } else {
+            uncached_items.push(single_item);
+        }
+    }
+    let planned_batches = plan_d8_batches(
+        &uncached_items,
+        D8_MAX_BATCH_BYTES,
+        D8_MAX_BATCH_JARS,
+        D8_ISOLATED_JAR_BYTES,
+    );
+    let mut misses: Vec<(String, D8BatchJob)> = Vec::new();
+    for batch in planned_batches {
+        let batch_key =
+            d8_batch_cache_key(&toolchain.build_tools_version, build_type, min_sdk, &batch);
+        let dest = if batch.len() == 1 {
+            lib_dex_root.join(&batch[0].jar_sha[..16])
+        } else {
+            lib_dex_root.join(format!("batch-{}", &batch_key[..16]))
+        };
+        // Single-JAR misses were already checked above against the exact same key.
+        let batch_hit = batch.len() > 1 && check_shared_then_local(&batch_key, &dest)?;
+        if !batch_hit {
+            misses.push((
+                batch_key.clone(),
+                D8BatchJob {
+                    jar_paths: batch.into_iter().map(|i| i.jar_path).collect(),
+                    out_dir: dest.clone(),
+                },
+            ));
+        }
+        lib_dex_dirs.push(dest);
+        lib_dex_keys.push(batch_key);
+    }
+    lib_dex_keys.sort();
+    let miss_batch_count = misses.len();
+    let mut used_d8_daemon = false;
+    if !misses.is_empty() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("d8 library dexing cancelled".to_string());
+        }
+        let jobs: Vec<D8BatchJob> = misses
+            .iter()
+            .map(|(_, j)| D8BatchJob {
+                jar_paths: j.jar_paths.clone(),
+                out_dir: j.out_dir.clone(),
+            })
+            .collect();
+        let cached_before_dex = cached_jars;
+        let detail_for_progress = detail.clone();
+        let d8_progress = move |done: usize, _total: usize| {
+            let overall = (cached_before_dex + done).min(total_jars);
+            if let Some(d) = &detail_for_progress {
+                if let Ok(mut d) = d.lock() {
+                    *d = format!("{overall}/{total_jars} jars");
+                }
+            }
+        };
+        used_d8_daemon = run_d8_batch(
+            &jobs,
+            min_sdk,
+            build_type,
+            toolchain,
+            cas.root(),
+            work_dir,
+            use_daemon,
+            Some(&d8_progress),
+        )?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("d8 library dexing cancelled".to_string());
+        }
+        for (key, job) in &misses {
+            shared_dex_cas.store_dir(key, &job.out_dir)?;
+        }
+    }
+    let dur = t_lib.elapsed();
+    let stage = if miss_batch_count > 0 {
+        let dtag = if used_d8_daemon { ", daemon" } else { "" };
+        let bword = if miss_batch_count == 1 {
+            "batch"
+        } else {
+            "batches"
+        };
+        let label = format!("d8 libs ({total_jars} jars, {miss_batch_count} {bword}{dtag})");
+        StageReport {
+            label,
+            duration: dur,
+            cache_hit: false,
+        }
+    } else {
+        let label = format!("d8 libs ({total_jars} jars)");
+        StageReport {
+            label,
+            duration: dur,
+            cache_hit: !all_jars_for_dex.is_empty(),
+        }
+    };
+    Ok(LibDexOutcome {
+        all_jars_for_dex,
+        lib_dex_dirs,
+        lib_dex_keys,
+        stage,
+    })
+}
+
+/// Output of the timed KSP2 stage for one module.
+struct KspStageOutput {
+    kotlin_sources: Vec<PathBuf>,
+    java_sources: Vec<PathBuf>,
+    classes_dir: Option<PathBuf>,
+    stage: StageReport,
+}
+
+/// Runs KSP2 as its own reported stage for a module, returning generated
+/// Kotlin/Java sources and class outputs.
+#[allow(clippy::too_many_arguments)]
+fn run_module_ksp_stage(
+    module: &ModuleConfig,
+    project_dir: &Path,
+    toolchain: &Toolchain,
+    cas: &CasCache,
+    offline: bool,
+    gen_dir: &PathBuf,
+    java_roots: &mut Vec<PathBuf>,
+    r_classes: Option<&Path>,
+    dep_jars: &[PathBuf],
+    runtime_jars: &[PathBuf],
+    lib_cp_dirs: &[PathBuf],
+    out_base_dir: &Path,
+    ksp_res_key: &str,
+    ksp_proguard_files: &mut Vec<(String, PathBuf)>,
+    ksp_res_extras: &mut Vec<(String, PathBuf)>,
+    use_daemon: bool,
+    ui: &mut LiveProgress,
+) -> Result<KspStageOutput, String> {
+    let mut ksp_cp = vec![
+        toolchain.android_jar.clone(),
+        toolchain.kotlin_stdlib.clone(),
+    ];
+    if let Some(r) = r_classes {
+        ksp_cp.push(r.to_path_buf());
+    }
+    ksp_cp.extend(dep_jars.iter().cloned());
+    ksp_cp.extend(runtime_jars.iter().cloned());
+    ksp_cp.extend(lib_cp_dirs.iter().cloned());
+
+    ui.start_stage(&format!("ksp :{}", module.name));
+    let t_ksp = Instant::now();
+    let ksp_out = run_ksp2(KspRequest {
+        module,
+        project_dir,
+        gen_source_roots: std::slice::from_ref(gen_dir),
+        java_source_roots: java_roots,
+        classpath: &ksp_cp,
+        out_base_dir,
+        cache_root: cas.root(),
+        toolchain,
+        offline,
+        use_daemon,
+    })?;
+    let mut kotlin_sources = Vec::new();
+    collect_files(&ksp_out.kotlin_dir, "kt", &mut kotlin_sources)?;
+    let mut java_sources = Vec::new();
+    collect_files(&ksp_out.java_dir, "java", &mut java_sources)?;
+    let classes_dir = ksp_out
+        .classes_dir
+        .is_dir()
+        .then(|| ksp_out.classes_dir.clone());
+    if ksp_out.resources_dir.is_dir() {
+        cas.store_dir(ksp_res_key, &ksp_out.resources_dir)?;
+        collect_ksp_resources(&ksp_out.resources_dir, ksp_proguard_files, ksp_res_extras)?;
+    }
+    if ksp_out.java_dir.is_dir() {
+        java_roots.push(ksp_out.java_dir);
+    }
+    let dur = t_ksp.elapsed();
+    let label = format!(
+        "ksp :{} ({} kt, {} java)",
+        module.name,
+        kotlin_sources.len(),
+        java_sources.len()
+    );
+    ui.finish_stage(&label, dur, false);
+    Ok(KspStageOutput {
+        kotlin_sources,
+        java_sources,
+        classes_dir,
+        stage: StageReport {
+            label,
+            duration: dur,
+            cache_hit: false,
+        },
+    })
+}
+
 pub fn build_workspace_target(
     ws: &WorkspaceConfig,
     project_dir: &Path,
@@ -1521,6 +1906,7 @@ fn build_workspace_target_inner(
     }
     fs::create_dir_all(&work_root)
         .map_err(|e| format!("failed to create {}: {e}", work_root.display()))?;
+    let app_work = work_root.join(&target_module.name);
 
     let mut header_tags = vec![
         toolchain.platform_name.clone(),
@@ -1799,6 +2185,100 @@ fn build_workspace_target_inner(
     let mut extra_runtime_hashes: Vec<String> = Vec::new();
     let ext_cp: Vec<String> = dep_jars.iter().map(|p| p.display().to_string()).collect();
 
+    // Resolve compiler plugins for every module up front (this only resolves JARs,
+    // no compilation) so the complete runtime-JAR set is known before library dexing.
+    // Library modules first, then the app, preserving the historical runtime-JAR order.
+    let mut lib_resolved_plugs: HashMap<String, crate::plugins::ResolvedCompilerPlugins> =
+        HashMap::new();
+    for mod_name in &order {
+        let module = *by_name.get(mod_name.as_str()).ok_or_else(|| {
+            format!("internal error: module '{mod_name}' is in the build order but missing from the workspace")
+        })?;
+        if module.kind == ModuleKind::App {
+            continue;
+        }
+        let rp = resolve_module_compiler_plugins(
+            module,
+            project_dir,
+            toolchain,
+            cas,
+            &dep_jars,
+            opts.offline,
+        )?;
+        for rt in &rp.runtime_jars {
+            if !extra_runtime_jars.contains(rt) {
+                extra_runtime_jars.push(rt.clone());
+                extra_runtime_hashes.push(sha256_file(rt)?);
+            }
+        }
+        lib_resolved_plugs.insert(module.name.clone(), rp);
+    }
+    let app_resolved_plugs = resolve_module_compiler_plugins(
+        target_module,
+        project_dir,
+        toolchain,
+        cas,
+        &dep_jars,
+        opts.offline,
+    )?;
+    for rt in &app_resolved_plugs.runtime_jars {
+        if !extra_runtime_jars.contains(rt) {
+            extra_runtime_jars.push(rt.clone());
+            extra_runtime_hashes.push(sha256_file(rt)?);
+        }
+    }
+
+    // Start library DEXing in the background for non-shrink builds: it only depends
+    // on resolved dependency JARs + plugin runtime JARs + the Kotlin stdlib, so it can
+    // run concurrently with manifest/aapt2/javac/Kotlin compilation.
+    // Per-invocation directory: a background D8 worker detached after an early
+    // compile error can only write into its own directory, never one a later
+    // build reads.
+    let lib_dex_root = app_work.join(format!(
+        "lib-dex-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let total_dex_jars = dep_jars.len() + extra_runtime_jars.len() + 1;
+    let background_lib_dex: Option<BackgroundDex> = if !opts.shrink && parallel_stages_enabled() {
+        let dep_jars_bg = dep_jars.clone();
+        let extra_runtime_jars_bg = extra_runtime_jars.clone();
+        let known_jar_sha_bg = known_jar_sha.clone();
+        let toolchain_bg = toolchain.clone();
+        let cas_bg = cas.clone();
+        let lib_dex_root_bg = lib_dex_root.clone();
+        let app_work_bg = app_work.clone();
+        let min_sdk = target_module.min_sdk;
+        let use_daemon = opts.use_daemon;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let handle = thread::spawn(move || {
+            dex_library_jars(
+                &dep_jars_bg,
+                &extra_runtime_jars_bg,
+                &known_jar_sha_bg,
+                &toolchain_bg,
+                &cas_bg,
+                &lib_dex_root_bg,
+                &app_work_bg,
+                min_sdk,
+                build_type,
+                use_daemon,
+                None,
+                &cancel_bg,
+            )
+        });
+        Some(BackgroundDex {
+            handle: Some(handle),
+            cancel,
+        })
+    } else {
+        None
+    };
+
     for mod_name in &order {
         let module = *by_name.get(mod_name.as_str()).ok_or_else(|| {
                 format!("internal error: module '{mod_name}' is in the build order but missing from the workspace")
@@ -1812,20 +2292,12 @@ fn build_workspace_target_inner(
         fs::create_dir_all(&gen_dir).map_err(|e| format!("mkdir failed: {e}"))?;
         let bc_file =
             generate_build_config_with_variant(module, build_type, Some(&variant), &gen_dir)?;
-        let resolved_plugs = resolve_module_compiler_plugins(
-            module,
-            project_dir,
-            toolchain,
-            cas,
-            &dep_jars,
-            opts.offline,
-        )?;
-        for rt in &resolved_plugs.runtime_jars {
-            if !extra_runtime_jars.contains(rt) {
-                extra_runtime_jars.push(rt.clone());
-                extra_runtime_hashes.push(sha256_file(rt)?);
-            }
-        }
+        let resolved_plugs = lib_resolved_plugs.remove(&module.name).ok_or_else(|| {
+            format!(
+                "internal error: resolved compiler plugins missing for library module '{}'",
+                module.name
+            )
+        })?;
 
         let mut h = Sha256::new();
         h.update(b"stage=lib-kotlinc-v3\0");
@@ -1875,13 +2347,13 @@ fn build_workspace_target_inner(
         let key = h.finish_hex();
 
         let ksp_res_key = format!("{key}-ksp-res");
-        let t = Instant::now();
-        ui.start_stage(&format!("kotlinc :{}", module.name));
+        let mut t = Instant::now();
         let hit = cas.restore_dir(&key, &classes_dir)?;
         let mut used_daemon = false;
         let mut used_ic = false;
         let mut compiled_summary: Option<String> = None;
         if hit {
+            ui.start_stage(&format!("kotlinc :{}", module.name));
             if !module.ksp_deps.is_empty() {
                 let ksp_res_dir = mod_work.join("ksp-res");
                 if cas.restore_dir(&ksp_res_key, &ksp_res_dir)? {
@@ -1894,53 +2366,47 @@ fn build_workspace_target_inner(
             }
         } else {
             fs::create_dir_all(&classes_dir).map_err(|e| format!("mkdir failed: {e}"))?;
-            let mut ksp_kt_sources = Vec::new();
-            let mut ksp_java_sources = Vec::new();
             let mut java_roots = Vec::new();
-            let mut ksp_classes_dir: Option<PathBuf> = None;
             if module.java_dir.is_dir() {
                 java_roots.push(module.java_dir.clone());
             }
-            if !module.ksp_deps.is_empty() {
-                let mut ksp_cp = vec![
-                    toolchain.android_jar.clone(),
-                    toolchain.kotlin_stdlib.clone(),
-                ];
-                ksp_cp.extend(dep_jars.iter().cloned());
-                ksp_cp.extend(resolved_plugs.runtime_jars.iter().cloned());
-                for dep in &module.deps {
-                    if let Some(dir) = lib_class_dirs.get(dep) {
-                        ksp_cp.push(dir.clone());
-                    }
-                }
-                let ksp_out = run_ksp2(KspRequest {
+            let (ksp_kt_sources, ksp_java_sources, ksp_classes_dir) = if !module.ksp_deps.is_empty()
+            {
+                let lib_cp_dirs: Vec<PathBuf> = module
+                    .deps
+                    .iter()
+                    .filter_map(|dep| lib_class_dirs.get(dep).cloned())
+                    .collect();
+                let ksp_stage = run_module_ksp_stage(
                     module,
                     project_dir,
-                    gen_source_roots: std::slice::from_ref(&gen_dir),
-                    java_source_roots: &java_roots,
-                    classpath: &ksp_cp,
-                    out_base_dir: &mod_work.join("ksp"),
-                    cache_root: cas.root(),
                     toolchain,
-                    offline: opts.offline,
-                })?;
-                collect_files(&ksp_out.kotlin_dir, "kt", &mut ksp_kt_sources)?;
-                collect_files(&ksp_out.java_dir, "java", &mut ksp_java_sources)?;
-                if ksp_out.classes_dir.is_dir() {
-                    ksp_classes_dir = Some(ksp_out.classes_dir.clone());
-                }
-                if ksp_out.resources_dir.is_dir() {
-                    cas.store_dir(&ksp_res_key, &ksp_out.resources_dir)?;
-                    collect_ksp_resources(
-                        &ksp_out.resources_dir,
-                        &mut ksp_proguard_files,
-                        &mut ksp_res_extras,
-                    )?;
-                }
-                if ksp_out.java_dir.is_dir() {
-                    java_roots.push(ksp_out.java_dir);
-                }
-            }
+                    cas,
+                    opts.offline,
+                    &gen_dir,
+                    &mut java_roots,
+                    None,
+                    &dep_jars,
+                    &resolved_plugs.runtime_jars,
+                    &lib_cp_dirs,
+                    &mod_work.join("ksp"),
+                    &ksp_res_key,
+                    &mut ksp_proguard_files,
+                    &mut ksp_res_extras,
+                    opts.use_daemon,
+                    ui,
+                )?;
+                stages.push(ksp_stage.stage);
+                (
+                    ksp_stage.kotlin_sources,
+                    ksp_stage.java_sources,
+                    ksp_stage.classes_dir,
+                )
+            } else {
+                (Vec::new(), Vec::new(), None)
+            };
+            ui.start_stage(&format!("kotlinc :{}", module.name));
+            t = Instant::now();
 
             let mut kt_sources = vec![bc_file];
             collect_kt_sources(module, &mut kt_sources)?;
@@ -2100,7 +2566,6 @@ fn build_workspace_target_inner(
         lib_class_dirs.insert(module.name.clone(), classes_dir);
     }
 
-    let app_work = work_root.join(&target_module.name);
     let merged_manifest = app_work.join("AndroidManifest.xml");
     let compiled_res = app_work.join("res-flat");
     let link_dir = app_work.join("link");
@@ -2529,20 +2994,7 @@ fn build_workspace_target_inner(
 
     // Stage: app kotlinc (+ Compose / Serialization / Parcelize / generic -Xplugin + KSP2 + mixed Java, cached)
     {
-        let resolved_plugs = resolve_module_compiler_plugins(
-            target_module,
-            project_dir,
-            toolchain,
-            cas,
-            &dep_jars,
-            opts.offline,
-        )?;
-        for rt in &resolved_plugs.runtime_jars {
-            if !extra_runtime_jars.contains(rt) {
-                extra_runtime_jars.push(rt.clone());
-                extra_runtime_hashes.push(sha256_file(rt)?);
-            }
-        }
+        let resolved_plugs = &app_resolved_plugs;
 
         let mut h = Sha256::new();
         h.update(b"stage=app-kotlinc-v3\0");
@@ -2601,8 +3053,7 @@ fn build_workspace_target_inner(
         let key = h.finish_hex();
 
         let ksp_res_key = format!("{key}-ksp-res");
-        let t = Instant::now();
-        ui.start_stage(&format!("kotlinc :{}", target_module.name));
+        let mut t = Instant::now();
         // Force a fresh kotlinc run when --compose-reports is requested so reports/metrics are emitted on disk.
         let want_reports = opts.compose_reports_dir.is_some() && target_module.compose;
         let hit = if want_reports {
@@ -2614,6 +3065,7 @@ fn build_workspace_target_inner(
         let mut used_ic = false;
         let mut compiled_summary: Option<String> = None;
         if hit {
+            ui.start_stage(&format!("kotlinc :{}", target_module.name));
             if !target_module.ksp_deps.is_empty() {
                 let ksp_res_dir = app_work.join("ksp-res");
                 if cas.restore_dir(&ksp_res_key, &ksp_res_dir)? {
@@ -2626,57 +3078,49 @@ fn build_workspace_target_inner(
             }
         } else {
             fs::create_dir_all(&kt_classes).map_err(|e| format!("mkdir failed: {e}"))?;
-            let mut ksp_kt_sources = Vec::new();
-            let mut ksp_java_sources = Vec::new();
             let mut java_roots = Vec::new();
-            let mut ksp_classes_dir: Option<PathBuf> = None;
             if target_module.java_dir.is_dir() {
                 java_roots.push(target_module.java_dir.clone());
             }
             if let Some(ref vb) = vb_gen_dir {
                 java_roots.push(vb.clone());
             }
-            if !target_module.ksp_deps.is_empty() {
-                let mut ksp_cp = vec![
-                    toolchain.android_jar.clone(),
-                    toolchain.kotlin_stdlib.clone(),
-                    r_classes.clone(),
-                ];
-                ksp_cp.extend(dep_jars.iter().cloned());
-                ksp_cp.extend(resolved_plugs.runtime_jars.iter().cloned());
-                for dep in &order {
-                    if let Some(dir) = lib_class_dirs.get(dep) {
-                        ksp_cp.push(dir.clone());
-                    }
-                }
-                let ksp_out = run_ksp2(KspRequest {
-                    module: target_module,
-                    project_dir,
-                    gen_source_roots: std::slice::from_ref(&gen_dir),
-                    java_source_roots: &java_roots,
-                    classpath: &ksp_cp,
-                    out_base_dir: &app_work.join("ksp"),
-                    cache_root: cas.root(),
-                    toolchain,
-                    offline: opts.offline,
-                })?;
-                collect_files(&ksp_out.kotlin_dir, "kt", &mut ksp_kt_sources)?;
-                collect_files(&ksp_out.java_dir, "java", &mut ksp_java_sources)?;
-                if ksp_out.classes_dir.is_dir() {
-                    ksp_classes_dir = Some(ksp_out.classes_dir.clone());
-                }
-                if ksp_out.resources_dir.is_dir() {
-                    cas.store_dir(&ksp_res_key, &ksp_out.resources_dir)?;
-                    collect_ksp_resources(
-                        &ksp_out.resources_dir,
+            let (ksp_kt_sources, ksp_java_sources, ksp_classes_dir) =
+                if !target_module.ksp_deps.is_empty() {
+                    let lib_cp_dirs: Vec<PathBuf> = order
+                        .iter()
+                        .filter_map(|dep| lib_class_dirs.get(dep).cloned())
+                        .collect();
+                    let ksp_stage = run_module_ksp_stage(
+                        target_module,
+                        project_dir,
+                        toolchain,
+                        cas,
+                        opts.offline,
+                        &gen_dir,
+                        &mut java_roots,
+                        Some(&r_classes),
+                        &dep_jars,
+                        &resolved_plugs.runtime_jars,
+                        &lib_cp_dirs,
+                        &app_work.join("ksp"),
+                        &ksp_res_key,
                         &mut ksp_proguard_files,
                         &mut ksp_res_extras,
+                        opts.use_daemon,
+                        ui,
                     )?;
-                }
-                if ksp_out.java_dir.is_dir() {
-                    java_roots.push(ksp_out.java_dir);
-                }
-            }
+                    stages.push(ksp_stage.stage);
+                    (
+                        ksp_stage.kotlin_sources,
+                        ksp_stage.java_sources,
+                        ksp_stage.classes_dir,
+                    )
+                } else {
+                    (Vec::new(), Vec::new(), None)
+                };
+            ui.start_stage(&format!("kotlinc :{}", target_module.name));
+            t = Instant::now();
 
             let mut kt_sources = vec![bc_file];
             collect_kt_sources(target_module, &mut kt_sources)?;
@@ -2728,7 +3172,7 @@ fn build_workspace_target_inner(
                 mod_reports_dir.as_deref(),
             )?;
             build_serialization_args(&mut flags, target_module, toolchain)?;
-            append_resolved_plugin_args(&mut flags, &resolved_plugs);
+            append_resolved_plugin_args(&mut flags, resolved_plugs);
 
             let mut cp_h = Sha256::new();
             cp_h.update(toolchain.kotlinc_fingerprint.as_bytes());
@@ -3283,63 +3727,43 @@ fn build_workspace_target_inner(
         });
     } else {
         // Incremental per-JAR dex caching + fast dex merge!
-        let mut all_jars_for_dex = dep_jars.clone();
-        all_jars_for_dex.extend(extra_runtime_jars.iter().cloned());
-        all_jars_for_dex.push(toolchain.kotlin_stdlib.clone());
-
-        let lib_dex_root = app_work.join("lib-dex");
-        let mut lib_dex_dirs: Vec<PathBuf> = Vec::with_capacity(all_jars_for_dex.len());
-        let mut lib_dex_keys: Vec<String> = Vec::with_capacity(all_jars_for_dex.len());
-        let mut uncached_items: Vec<D8JarItem> = Vec::new();
-        let mut cached_jars = 0usize;
-        let t_lib = Instant::now();
-        let total_jars = all_jars_for_dex.len();
-        let lib_detail = ui.detail_sink();
-        ui.start_stage(&format!("d8 libs ({total_jars} jars)"));
-        if let Ok(mut d) = lib_detail.lock() {
-            *d = format!("0/{total_jars} jars");
-        }
-        let unhashed: Vec<(usize, PathBuf)> = all_jars_for_dex
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| (!known_jar_sha.contains_key(p)).then_some((i, p.clone())))
-            .collect();
-        let mut computed_shas: HashMap<usize, String> = HashMap::new();
-        if !unhashed.is_empty() {
-            let workers = cpu_worker_count(8).min(unhashed.len());
-            let cursor = AtomicUsize::new(0);
-            let hash_results: Vec<Result<Vec<(usize, String)>, String>> = thread::scope(|s| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    let cursor = &cursor;
-                    let unhashed = &unhashed;
-                    handles.push(s.spawn(move || {
-                        let mut local = Vec::new();
-                        loop {
-                            let pos = cursor.fetch_add(1, Ordering::Relaxed);
-                            if pos >= unhashed.len() {
-                                break;
-                            }
-                            let (idx, ref p) = unhashed[pos];
-                            local.push((idx, sha256_file(p)?));
-                        }
-                        Ok::<_, String>(local)
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .unwrap_or_else(|_| Err("jar hash worker panicked".to_string()))
-                    })
-                    .collect()
-            });
-            for res in hash_results {
-                for (idx, sha) in res? {
-                    computed_shas.insert(idx, sha);
-                }
+        // In parallel mode the `d8 libs` stage was started before Kotlin compilation
+        // and has been running concurrently; join it now and report its stage line.
+        let outcome = if let Some(bg) = background_lib_dex {
+            if !bg.is_finished() {
+                ui.start_stage(&format!("d8 libs ({total_dex_jars} jars)"));
             }
-        }
+            bg.join()?
+        } else {
+            ui.start_stage(&format!("d8 libs ({total_dex_jars} jars)"));
+            let detail = ui.detail_sink();
+            dex_library_jars(
+                &dep_jars,
+                &extra_runtime_jars,
+                &known_jar_sha,
+                toolchain,
+                cas,
+                &lib_dex_root,
+                &app_work,
+                target_module.min_sdk,
+                build_type,
+                opts.use_daemon,
+                Some(detail),
+                &AtomicBool::new(false),
+            )?
+        };
+        let dur = outcome.stage.duration;
+        ui.finish_stage(&outcome.stage.label, dur, outcome.stage.cache_hit);
+        stages.push(StageReport {
+            label: outcome.stage.label,
+            duration: dur,
+            cache_hit: outcome.stage.cache_hit,
+        });
+        let all_jars_for_dex = outcome.all_jars_for_dex;
+        let lib_dex_dirs = outcome.lib_dex_dirs;
+        let lib_dex_keys = outcome.lib_dex_keys;
+
+        // Shared action cache helpers reused by library dex merging below.
         let shared_dex_cas =
             CasCache::new(shared_cache_dir(), cas.is_enabled()).with_remote(cas.remote_config());
         let check_shared_then_local = |key: &str, dest: &Path| -> Result<bool, String> {
@@ -3352,127 +3776,7 @@ fn build_workspace_target_inner(
             }
             Ok(false)
         };
-        for (idx, jar_path) in all_jars_for_dex.iter().enumerate() {
-            let jar_sha = match known_jar_sha.get(jar_path) {
-                Some(s) => s.clone(),
-                None => computed_shas[&idx].clone(),
-            };
-            let single_item = D8JarItem {
-                jar_path: jar_path.clone(),
-                jar_sha: jar_sha.clone(),
-                size_bytes: fs::metadata(jar_path)
-                    .map_err(|e| format!("failed to stat {}: {e}", jar_path.display()))?
-                    .len(),
-            };
-            let single_key = d8_batch_cache_key(
-                &toolchain.build_tools_version,
-                build_type,
-                target_module.min_sdk,
-                std::slice::from_ref(&single_item),
-            );
-            let single_dest = lib_dex_root.join(&jar_sha[..16]);
-            if check_shared_then_local(&single_key, &single_dest)? {
-                lib_dex_dirs.push(single_dest);
-                lib_dex_keys.push(single_key);
-                cached_jars += 1;
-                if let Ok(mut d) = lib_detail.lock() {
-                    *d = format!("{cached_jars}/{total_jars} jars");
-                }
-            } else {
-                uncached_items.push(single_item);
-            }
-        }
-        let planned_batches = plan_d8_batches(
-            &uncached_items,
-            D8_MAX_BATCH_BYTES,
-            D8_MAX_BATCH_JARS,
-            D8_ISOLATED_JAR_BYTES,
-        );
-        let mut misses: Vec<(String, D8BatchJob)> = Vec::new();
-        for batch in planned_batches {
-            let batch_key = d8_batch_cache_key(
-                &toolchain.build_tools_version,
-                build_type,
-                target_module.min_sdk,
-                &batch,
-            );
-            let dest = if batch.len() == 1 {
-                lib_dex_root.join(&batch[0].jar_sha[..16])
-            } else {
-                lib_dex_root.join(format!("batch-{}", &batch_key[..16]))
-            };
-            // Single-JAR misses were already checked above against the exact same key.
-            let batch_hit = batch.len() > 1 && check_shared_then_local(&batch_key, &dest)?;
-            if !batch_hit {
-                misses.push((
-                    batch_key.clone(),
-                    D8BatchJob {
-                        jar_paths: batch.into_iter().map(|i| i.jar_path).collect(),
-                        out_dir: dest.clone(),
-                    },
-                ));
-            }
-            lib_dex_dirs.push(dest);
-            lib_dex_keys.push(batch_key);
-        }
-        lib_dex_keys.sort();
-        let miss_batch_count = misses.len();
-        if !misses.is_empty() {
-            let jobs: Vec<D8BatchJob> = misses
-                .iter()
-                .map(|(_, j)| D8BatchJob {
-                    jar_paths: j.jar_paths.clone(),
-                    out_dir: j.out_dir.clone(),
-                })
-                .collect();
-            let cached_before_dex = cached_jars;
-            let d8_progress = |done: usize, _total: usize| {
-                let overall = (cached_before_dex + done).min(total_jars);
-                if let Ok(mut d) = lib_detail.lock() {
-                    *d = format!("{overall}/{total_jars} jars");
-                }
-            };
-            let used_d8_daemon = run_d8_batch(
-                &jobs,
-                target_module.min_sdk,
-                build_type,
-                toolchain,
-                cas.root(),
-                &app_work,
-                opts.use_daemon,
-                Some(&d8_progress),
-            )?;
-            for (key, job) in &misses {
-                shared_dex_cas.store_dir(key, &job.out_dir)?;
-            }
-            let dtag = if used_d8_daemon { ", daemon" } else { "" };
-            let bword = if miss_batch_count == 1 {
-                "batch"
-            } else {
-                "batches"
-            };
-            let dur = t_lib.elapsed();
-            let label = format!(
-                "d8 libs ({} jars, {miss_batch_count} {bword}{dtag})",
-                all_jars_for_dex.len()
-            );
-            ui.finish_stage(&label, dur, false);
-            stages.push(StageReport {
-                label,
-                duration: dur,
-                cache_hit: false,
-            });
-        } else {
-            let dur = t_lib.elapsed();
-            let label = format!("d8 libs ({} jars)", all_jars_for_dex.len());
-            let hit = !all_jars_for_dex.is_empty();
-            ui.finish_stage(&label, dur, hit);
-            stages.push(StageReport {
-                label,
-                duration: dur,
-                cache_hit: hit,
-            });
-        }
+
         let mut lib_dex_inputs: Vec<PathBuf> = Vec::new();
         for dest in &lib_dex_dirs {
             let mut jar_dex = Vec::new();
@@ -5135,6 +5439,18 @@ shrink = true
         std::env::remove_var(&store_env);
         std::env::remove_var(&key_env);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parallel_stages_flag_parsing() {
+        assert_eq!(parse_parallel_stages_flag("1"), Some(true));
+        assert_eq!(parse_parallel_stages_flag("true"), Some(true));
+        assert_eq!(parse_parallel_stages_flag("YES"), Some(true));
+        assert_eq!(parse_parallel_stages_flag("0"), Some(false));
+        assert_eq!(parse_parallel_stages_flag("false"), Some(false));
+        assert_eq!(parse_parallel_stages_flag("no"), Some(false));
+        assert_eq!(parse_parallel_stages_flag("maybe"), None);
+        assert_eq!(parse_parallel_stages_flag(""), None);
     }
 
     #[test]

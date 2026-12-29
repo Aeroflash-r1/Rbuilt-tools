@@ -154,6 +154,7 @@ jobs:
           unzip -p "$APK" 'classes*.dex' | grep -a -q 'Ldev/rbuild/hello/MainActivity;'
           test ! -f "$NODAEMON_CACHE/worker/kt-daemon.state"
           test ! -f "$NODAEMON_CACHE/worker/d8-daemon.state"
+          test ! -f "$NODAEMON_CACHE/worker/ksp-daemon.state"
 
       - name: Build and verify samples/hilt-app (Hilt without Gradle)
         run: |
@@ -165,6 +166,7 @@ jobs:
           unzip -p "$APK" 'classes*.dex' | grep -a -q 'Ldev/rbuild/hilt/Hilt_HiltApp;'
           unzip -p "$APK" 'classes*.dex' | grep -a -q 'Ldev/rbuild/hilt/Hilt_MainActivity;'
           unzip -p "$APK" 'classes*.dex' | grep -a -q 'Ldev/rbuild/hilt/lib/LibModule;'
+          rbuild daemon status rbuild/samples/hilt-app | grep -q 'KSP daemon running'
 
       - name: Build and verify samples/phone-wear-workspace
         run: |

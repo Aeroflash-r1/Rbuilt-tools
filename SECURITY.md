@@ -53,7 +53,7 @@ rbuild's security posture, in brief:
   SHA-256 manifest, but the manifest comes from the same remote, so a
   compromised cache can serve self-consistent malicious entries. Only use
   remote caches you trust to build your code.
-- **Local daemons** (Kotlin/D8) listen on loopback only; their auth token
+- **Local daemons** (Kotlin/D8/KSP) listen on loopback only; their auth token
   is passed over stdin (never argv/`/proc/<pid>/cmdline`) and stored in an
   owner-only (`0600`) state file.
 - **Releases** are built by GitHub Actions, carry `SHA256SUMS`, and have

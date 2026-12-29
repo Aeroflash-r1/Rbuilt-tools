@@ -1,8 +1,6 @@
+use crate::zip_append::write_file_zip_entries;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-use crate::zip_append::write_file_zip_entries;
 
 /// Encodes a minimal spec-compliant `BundleConfig.pb` (`com.android.bundle.BundleConfig`)
 /// in pure Rust protobuf wire format (zero external protobuf crates).
@@ -75,31 +73,15 @@ pub fn assemble_aab(
     fs::create_dir_all(unpack_dir)
         .map_err(|e| format!("failed to create {}: {e}", unpack_dir.display()))?;
 
-    // Unpack aapt2's --proto-format output (contains AndroidManifest.xml, resources.pb, res/, assets/).
-    let unzip_ok = Command::new("unzip")
-        .args(["-q", "-o"])
-        .arg(proto_apk)
-        .arg("-d")
-        .arg(unpack_dir)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !unzip_ok {
-        let abs = fs::canonicalize(proto_apk).unwrap_or_else(|_| proto_apk.to_path_buf());
-        let out = Command::new(jar_tool)
-            .arg("xf")
-            .arg(&abs)
-            .current_dir(unpack_dir)
-            .output()
-            .map_err(|e| format!("failed to unpack proto APK: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "failed to unpack proto APK {}: {}",
-                proto_apk.display(),
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-    }
+    // Unpack aapt2's --proto-format output (contains AndroidManifest.xml,
+    // resources.pb, res/, assets/) in-process with the same safe ZIP reader
+    // used for AARs (no external `unzip`/`jar xf`). `jar_tool` is retained
+    // for API compatibility and no longer invoked.
+    let _ = jar_tool;
+    let proto_bytes = fs::read(proto_apk)
+        .map_err(|e| format!("failed to read proto APK {}: {e}", proto_apk.display()))?;
+    crate::aar::extract_zip_with_filter(&proto_bytes, unpack_dir, &|_| true)
+        .map_err(|e| format!("failed to unpack proto APK {}: {e}", proto_apk.display()))?;
 
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
     let bundle_config_path = unpack_dir.join("BundleConfig.pb");

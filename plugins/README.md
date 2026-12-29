@@ -30,7 +30,18 @@ compiler_plugins = ["build-info"]
 
 Discovery order is `~/.config/rbuild/plugins` → `$RBUILD_PLUGINS_DIR` → `<project>/plugins` (later sources override earlier ones with the same ID). Run `rbuild plugins my-app` to see discovered packs.
 
-Project-local packs (found under `<project>/plugins/`) are treated as untrusted by default: their shell `pre_build` / `post_build` hooks and custom `bytecode_transforms` shell commands are skipped unless you opt in with `--allow-hooks` (or `RBUILD_ALLOW_HOOKS=1`). Their dependencies, compiler plugins, `plugin_args`, and the built-in `hilt` transform still apply. When a project-local pack shadows a plugin ID from user config or `$RBUILD_PLUGINS_DIR`, rbuild prints a warning.
+## Trust boundary (read this before enabling hooks)
+
+rbuild draws a hard line between *declarative* configuration (dependency coordinates, compiler-plugin names/JARs, `plugin_args`, KSP deps — always applied) and *code execution* (shell hooks and custom bytecode transforms):
+
+| Source | Shell hooks / custom transforms | Gate |
+|---|---|---|
+| `rbuild.toml` workspace `[hooks]`, module `pre_build`/`post_build`, shell `bytecode_transforms` | Project-defined exec | Skipped with a warning unless `--allow-hooks` / `RBUILD_ALLOW_HOOKS=1` |
+| Project-local packs (`<project>/plugins/`) | Pack-defined exec | Same `--allow-hooks` gate |
+| Packs in `~/.config/rbuild/plugins` or `$RBUILD_PLUGINS_DIR` | Trusted by the user who installed them | Run without the flag — only put packs there from sources you trust |
+| Built-in `hilt` transform | Pure-Rust class-file rewrite, no shell | Always allowed |
+
+When a project-local pack shadows a plugin ID from user config or `$RBUILD_PLUGINS_DIR`, rbuild prints a warning. In short: merely *opening/building* an untrusted project must not execute its shell commands; pass `--allow-hooks` only for projects you trust like you would trust a `Makefile`.
 
 ## Create a new pack
 

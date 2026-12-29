@@ -30,6 +30,97 @@ pub struct ResolvedArtifact {
     pub url: String,
     pub sha256: String,
     pub local_path: PathBuf,
+    /// Verification provenance: `module-sha256` / `module-sha1` (checksum in
+    /// Gradle `.module` metadata), `sidecar-sha256` / `sidecar-sha1`
+    /// (repository `.sha256`/`.sha1` sidecar), `lockfile` (recorded in a v2
+    /// lockfile / verified against the lockfile SHA-256), `legacy-lockfile`
+    /// (pre-provenance v1 lock), or `unverified` (no checksum anywhere).
+    pub checksum_source: String,
+}
+
+/// Provenance label when no checksum could be verified for an artifact.
+pub const CHECKSUM_SOURCE_UNVERIFIED: &str = "unverified";
+/// Provenance label for artifacts from pre-provenance (v1) lockfiles.
+pub const CHECKSUM_SOURCE_LEGACY_LOCKFILE: &str = "legacy-lockfile";
+
+fn module_source(algo: &str) -> String {
+    format!("module-{algo}")
+}
+
+fn sidecar_source(algo: &str) -> String {
+    format!("sidecar-{algo}")
+}
+
+fn is_unverified_checksum_source(source: &str) -> bool {
+    source == CHECKSUM_SOURCE_UNVERIFIED || source == CHECKSUM_SOURCE_LEGACY_LOCKFILE
+}
+
+fn valid_checksum_source(source: &str) -> bool {
+    matches!(
+        source,
+        "module-sha256"
+            | "module-sha1"
+            | "sidecar-sha256"
+            | "sidecar-sha1"
+            | "lockfile"
+            | "legacy-lockfile"
+            | "unverified"
+    )
+}
+
+/// Env fallback (`RBUILD_REQUIRE_CHECKSUMS=1`) so host-side resolutions
+/// (KSP processors, compiler plugins, unit tests) obey the same policy
+/// when the CLI flag propagation sets it.
+fn require_checksums_env() -> bool {
+    std::env::var("RBUILD_REQUIRE_CHECKSUMS")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn warn_unverified_artifacts(artifacts: &[ResolvedArtifact]) {
+    let unverified: Vec<&ResolvedArtifact> = artifacts
+        .iter()
+        .filter(|a| is_unverified_checksum_source(&a.checksum_source))
+        .collect();
+    if unverified.is_empty() {
+        return;
+    }
+    eprintln!(
+        "  warning: {} artifact(s) loaded WITHOUT checksum verification (integrity unverified; pass --require-checksums to fail):",
+        unverified.len()
+    );
+    for a in &unverified {
+        eprintln!(
+            "    unverified: {}:{}:{} ({}) from {} [{}]",
+            a.group, a.artifact, a.version, a.ext, a.url, a.checksum_source
+        );
+    }
+}
+
+fn enforce_require_checksums(
+    artifacts: &[ResolvedArtifact],
+    require_checksums: bool,
+) -> Result<(), String> {
+    if !require_checksums {
+        return Ok(());
+    }
+    let unverified: Vec<String> = artifacts
+        .iter()
+        .filter(|a| is_unverified_checksum_source(&a.checksum_source))
+        .map(|a| {
+            format!(
+                "{}:{}:{} ({}) from {} [{}]",
+                a.group, a.artifact, a.version, a.ext, a.url, a.checksum_source
+            )
+        })
+        .collect();
+    if unverified.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "--require-checksums: {} artifact(s) have no verifiable checksum and cannot be trusted:\n  {}\nRegenerate the lockfile (delete rbuild.lock) or use repositories that publish .module checksums/.sha256 sidecars.",
+        unverified.len(),
+        unverified.join("\n  ")
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -266,6 +357,37 @@ pub fn resolve_dependencies_with_excludes(
     platform: VariantPlatform,
     progress: Option<&Arc<Mutex<String>>>,
 ) -> Result<Vec<ResolvedArtifact>, String> {
+    resolve_dependencies_with_excludes_require(
+        roots,
+        excludes,
+        repos,
+        cache_root,
+        lockfile_path,
+        bundled_kotlin_version,
+        offline,
+        platform,
+        progress,
+        false,
+    )
+}
+
+/// Like [`resolve_dependencies_with_excludes`], but when `require_checksums`
+/// is true (or `RBUILD_REQUIRE_CHECKSUMS=1`) fails if any artifact lacks a
+/// verifiable checksum (`--require-checksums` / F2 strict mode).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_dependencies_with_excludes_require(
+    roots: &[String],
+    excludes: &[String],
+    repos: &[String],
+    cache_root: &Path,
+    lockfile_path: &Path,
+    bundled_kotlin_version: &str,
+    offline: bool,
+    platform: VariantPlatform,
+    progress: Option<&Arc<Mutex<String>>>,
+    require_checksums: bool,
+) -> Result<Vec<ResolvedArtifact>, String> {
+    let require_checksums = require_checksums || require_checksums_env();
     if roots.is_empty() {
         return Ok(Vec::new());
     }
@@ -306,6 +428,7 @@ pub fn resolve_dependencies_with_excludes(
             Some(&legacy_m2),
             offline,
             progress,
+            require_checksums,
         );
     }
 
@@ -486,6 +609,7 @@ pub fn resolve_dependencies_with_excludes(
     // Collect downloadable targets first so we can report progress and download in parallel.
     let mut pending = Vec::new();
     let mut missing_jobs = Vec::new();
+    let mut cached_sources: HashMap<PathBuf, String> = HashMap::new();
     for ((group, artifact), version) in &selected_versions {
         let Some(meta) = artifacts_meta.get(&(group.clone(), artifact.clone())) else {
             continue;
@@ -510,6 +634,38 @@ pub fn resolve_dependencies_with_excludes(
             }
             needs_download = true;
         }
+        // Provenance for artifacts served from the local cache. In strict
+        // mode (`--require-checksums`) a cached file without a `.module`
+        // checksum is additionally verified against the repository sidecar
+        // so previously cached artifacts can still satisfy the policy.
+        if !needs_download {
+            let source = if let Some(exp) = &meta.checksum {
+                module_source(exp.algo)
+            } else if require_checksums && !offline {
+                match fetch_expected_checksum(&meta.url) {
+                    Some((algo, hex)) => {
+                        let expected = ExpectedChecksum {
+                            algo,
+                            hex: hex.clone(),
+                        };
+                        match verify_expected_checksum(&local_path, &expected) {
+                            Ok(()) => sidecar_source(algo),
+                            Err(e) => {
+                                cached_mismatch = Some(e);
+                                needs_download = true;
+                                String::new()
+                            }
+                        }
+                    }
+                    None => CHECKSUM_SOURCE_UNVERIFIED.to_string(),
+                }
+            } else {
+                CHECKSUM_SOURCE_UNVERIFIED.to_string()
+            };
+            if !needs_download {
+                cached_sources.insert(local_path.clone(), source);
+            }
+        }
         if needs_download {
             if offline {
                 if let Some(reason) = &cached_mismatch {
@@ -528,19 +684,26 @@ pub fn resolve_dependencies_with_excludes(
                 dest: local_path.clone(),
                 expected: meta.checksum.clone(),
                 check_sidecar: true,
+                provenance_hint: None,
             });
         }
         pending.push((group, artifact, version, meta, local_path));
     }
 
+    let mut downloaded_sources: HashMap<PathBuf, String> = HashMap::new();
     if !missing_jobs.is_empty() {
-        download_jobs_parallel(&missing_jobs, progress)?;
+        downloaded_sources = download_jobs_parallel(&missing_jobs, progress)?;
     }
 
     let paths: Vec<&Path> = pending.iter().map(|(_, _, _, _, p)| p.as_path()).collect();
     let hashes = sha256_files_parallel(&paths)?;
     let mut resolved = Vec::with_capacity(pending.len());
     for ((group, artifact, version, meta, local_path), sha256) in pending.into_iter().zip(hashes) {
+        let checksum_source = downloaded_sources
+            .get(&local_path)
+            .cloned()
+            .or_else(|| cached_sources.get(&local_path).cloned())
+            .unwrap_or_else(|| CHECKSUM_SOURCE_UNVERIFIED.to_string());
         resolved.push(ResolvedArtifact {
             group: group.to_string(),
             artifact: artifact.to_string(),
@@ -549,9 +712,12 @@ pub fn resolve_dependencies_with_excludes(
             url: meta.url.clone(),
             sha256,
             local_path,
+            checksum_source,
         });
     }
 
+    warn_unverified_artifacts(&resolved);
+    enforce_require_checksums(&resolved, require_checksums)?;
     write_lockfile(lockfile_path, &roots_key, &resolved)?;
     Ok(resolved)
 }
@@ -1069,17 +1235,21 @@ struct DownloadJob {
     /// `expected` checksum is known. Lockfile-driven downloads set this to
     /// false because `try_load_lockfile` verifies the lockfile SHA-256 itself.
     check_sidecar: bool,
+    /// Provenance recorded in the lockfile row; when set it overrides the
+    /// download-time label (the lockfile SHA-256 check is the verification).
+    provenance_hint: Option<String>,
 }
 
 fn download_jobs_parallel(
     jobs: &[DownloadJob],
     progress: Option<&Arc<Mutex<String>>>,
-) -> Result<(), String> {
+) -> Result<HashMap<PathBuf, String>, String> {
     let total = jobs.len();
     let next_idx = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let workers = total.min(cpu_worker_count(DOWNLOAD_WORKERS));
     let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let sources: Vec<Mutex<Option<String>>> = (0..total).map(|_| Mutex::new(None)).collect();
     let started = Instant::now();
     let standalone = if progress.is_none() {
         Some(StatusLine::start(format!("downloads 0/{total}")))
@@ -1109,7 +1279,11 @@ fn download_jobs_parallel(
                     job.expected.as_ref(),
                     job.check_sidecar,
                 ) {
-                    Ok(_) => {
+                    Ok((_, source)) => {
+                        let source = job.provenance_hint.clone().unwrap_or(source);
+                        if let Ok(mut slot) = sources[idx].lock() {
+                            *slot = Some(source);
+                        }
                         let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                         update_progress(sink, format!("downloads {n}/{total}: {}", job.label));
                     }
@@ -1149,7 +1323,16 @@ fn download_jobs_parallel(
             ),
         );
     }
-    Ok(())
+    let mut out = HashMap::with_capacity(jobs.len());
+    for (idx, job) in jobs.iter().enumerate() {
+        let source = sources[idx]
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .unwrap_or_else(|| CHECKSUM_SOURCE_UNVERIFIED.to_string());
+        out.insert(job.dest.clone(), source);
+    }
+    Ok(out)
 }
 
 fn is_bundled_kotlin_stdlib(group: &str, artifact: &str, version: &str, bundled: &str) -> bool {
@@ -2343,9 +2526,9 @@ fn record_sidecar_result(host: &str, suffix: &str, found: bool) {
 
 /// Verifies a freshly downloaded file against its repository checksum
 /// sidecar when one exists. A mismatch is a hard error.
-fn verify_download_checksum(url: &str, path: &Path) -> Result<(), String> {
+fn verify_download_checksum(url: &str, path: &Path) -> Result<Option<&'static str>, String> {
     let Some((algo, expected)) = fetch_expected_checksum(url) else {
-        return Ok(());
+        return Ok(None);
     };
     let actual = if algo == "sha256" {
         sha256_file(path)?
@@ -2357,7 +2540,11 @@ fn verify_download_checksum(url: &str, path: &Path) -> Result<(), String> {
             "checksum mismatch for {url}: expected {algo} {expected}, got {actual}"
         ));
     }
-    Ok(())
+    Ok(Some(if algo == "sha256" {
+        "sidecar-sha256"
+    } else {
+        "sidecar-sha1"
+    }))
 }
 
 /// Removes `.part.*` temp files for `dest` left by earlier (crashed) runs,
@@ -2389,7 +2576,7 @@ fn download_to_file_resilient(
     dest: &Path,
     expected: Option<&ExpectedChecksum>,
     check_sidecar: bool,
-) -> Result<u64, String> {
+) -> Result<(u64, String), String> {
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
@@ -2420,24 +2607,35 @@ fn download_to_file_resilient(
             // Verify the content before the artifact is committed to the cache:
             // prefer the checksum published in `.module` metadata; otherwise
             // (when enabled) fall back to the repository checksum sidecar.
-            let verify_result = if let Some(exp) = expected {
-                verify_expected_checksum(&tmp, exp)
-                    .map_err(|e| format!("checksum mismatch for {url}: {e}"))
+            let source_result: Result<String, String> = if let Some(exp) = expected {
+                match verify_expected_checksum(&tmp, exp) {
+                    Ok(()) => Ok(module_source(exp.algo)),
+                    Err(e) => Err(format!("checksum mismatch for {url}: {e}")),
+                }
             } else if check_sidecar {
-                verify_download_checksum(url, &tmp)
+                match verify_download_checksum(url, &tmp) {
+                    Ok(Some(label)) => Ok(label.to_string()),
+                    Ok(None) => Ok(CHECKSUM_SOURCE_UNVERIFIED.to_string()),
+                    Err(e) => Err(e),
+                }
             } else {
-                Ok(())
+                // Lockfile-driven download: the lockfile SHA-256 comparison
+                // in `try_load_lockfile` is the verification step.
+                Ok("lockfile".to_string())
             };
-            if let Err(e) = verify_result {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
-            }
+            let source = match source_result {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            };
             let size = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
             if let Err(e) = fs::rename(&tmp, dest) {
                 let _ = fs::remove_file(&tmp);
                 return Err(format!("failed to finalize {}: {e}", dest.display()));
             }
-            return Ok(size);
+            return Ok((size, source));
         }
 
         last_code = code;
@@ -2528,9 +2726,12 @@ fn lockfile_roots_key_matches(lockfile: &Path, expected_roots_key: &str) -> bool
             Err(_) => return false,
         }
     }
-    first_line.trim() == format!("# rbuild-lock-v1 roots={expected_roots_key}")
+    let header = first_line.trim();
+    header == format!("# rbuild-lock-v1 roots={expected_roots_key}")
+        || header == format!("# rbuild-lock-v2 roots={expected_roots_key}")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_load_lockfile(
     lockfile: &Path,
     expected_roots_key: &str,
@@ -2538,12 +2739,15 @@ fn try_load_lockfile(
     legacy_m2: Option<&Path>,
     offline: bool,
     progress: Option<&Arc<Mutex<String>>>,
+    require_checksums: bool,
 ) -> Result<Vec<ResolvedArtifact>, String> {
     let text = fs::read_to_string(lockfile).map_err(|e| format!("failed to read lockfile: {e}"))?;
     let mut lines = text.lines();
     let header = lines.next().ok_or("empty lockfile")?;
-    let expected_header = format!("# rbuild-lock-v1 roots={expected_roots_key}");
-    if header.trim() != expected_header {
+    let header = header.trim();
+    if header != format!("# rbuild-lock-v1 roots={expected_roots_key}")
+        && header != format!("# rbuild-lock-v2 roots={expected_roots_key}")
+    {
         return Err("lockfile roots changed".to_string());
     }
     struct LockEntry {
@@ -2554,6 +2758,7 @@ fn try_load_lockfile(
         sha256: String,
         ext: String,
         local_path: PathBuf,
+        checksum_source: String,
     }
     let mut entries = Vec::new();
     let mut missing_jobs = Vec::new();
@@ -2563,7 +2768,7 @@ fn try_load_lockfile(
             continue;
         }
         let cols: Vec<&str> = trimmed.split('|').collect();
-        if cols.len() != 4 {
+        if cols.len() != 4 && cols.len() != 5 {
             return Err("malformed lockfile entry".to_string());
         }
         let (ga, version) = cols[0].split_once('=').ok_or("malformed lockfile coord")?;
@@ -2571,6 +2776,18 @@ fn try_load_lockfile(
         let url = cols[1];
         let sha256 = cols[2];
         let ext = cols[3];
+        // v2 rows carry verification provenance; v1 rows predate it.
+        let checksum_source = if cols.len() == 5 {
+            if !valid_checksum_source(cols[4]) {
+                return Err(format!(
+                    "malformed lockfile entry '{trimmed}': unknown checksum provenance '{}'",
+                    cols[4]
+                ));
+            }
+            cols[4].to_string()
+        } else {
+            CHECKSUM_SOURCE_LEGACY_LOCKFILE.to_string()
+        };
         validate_maven_coord(group, artifact, version)
             .map_err(|e| format!("malformed lockfile entry '{trimmed}': {e}"))?;
         if ext.is_empty() || ext.len() > 16 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
@@ -2598,6 +2815,7 @@ fn try_load_lockfile(
                 expected: None,
                 // The lockfile's own SHA-256 is checked after download.
                 check_sidecar: false,
+                provenance_hint: Some(checksum_source.clone()),
             });
         }
         entries.push(LockEntry {
@@ -2608,6 +2826,7 @@ fn try_load_lockfile(
             sha256: sha256.to_string(),
             ext: ext.to_string(),
             local_path,
+            checksum_source,
         });
     }
 
@@ -2633,8 +2852,11 @@ fn try_load_lockfile(
             url: e.url,
             sha256: e.sha256,
             local_path: e.local_path,
+            checksum_source: e.checksum_source,
         });
     }
+    warn_unverified_artifacts(&out);
+    enforce_require_checksums(&out, require_checksums)?;
     Ok(out)
 }
 
@@ -2696,11 +2918,16 @@ fn write_lockfile(
     roots_key: &str,
     artifacts: &[ResolvedArtifact],
 ) -> Result<(), String> {
-    let mut out = format!("# rbuild-lock-v1 roots={roots_key}\n");
+    let mut out = format!("# rbuild-lock-v2 roots={roots_key}\n");
     for a in artifacts {
+        let source = if valid_checksum_source(&a.checksum_source) {
+            a.checksum_source.as_str()
+        } else {
+            CHECKSUM_SOURCE_UNVERIFIED
+        };
         out.push_str(&format!(
-            "{}:{}={}|{}|{}|{}\n",
-            a.group, a.artifact, a.version, a.url, a.sha256, a.ext
+            "{}:{}={}|{}|{}|{}|{}\n",
+            a.group, a.artifact, a.version, a.url, a.sha256, a.ext, source
         ));
     }
     write_file_atomic(lockfile, out.as_bytes())
@@ -3043,9 +3270,10 @@ mod tests {
             algo: "sha256",
             hex: sha256_bytes(body.as_bytes()),
         };
-        let size = download_to_file_resilient(&url, &dest_ok, Some(&expected), true)
+        let (size, source) = download_to_file_resilient(&url, &dest_ok, Some(&expected), true)
             .expect("download with matching checksum");
         assert_eq!(size, body.len() as u64);
+        assert_eq!(source, "module-sha256");
         assert_eq!(fs::read_to_string(&dest_ok).unwrap(), body);
 
         // Mismatched metadata checksum: hard error, no committed file, no temp leftover.
@@ -3463,5 +3691,85 @@ mod tests {
             expand_pom_prop("${parent.version}", "9.9", &pprops),
             "3.4.5"
         );
+    }
+
+    #[test]
+    fn lockfile_provenance_roundtrip_and_legacy_compat() {
+        let base = std::env::temp_dir().join(format!("rbuild_lock_prov_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let m2 = base.join("m2");
+        let url = "https://example.com/com/example/foo/1.0/foo-1.0.jar";
+        let rel = artifact_cache_rel_path("com.example", "foo", "1.0", "jar", url);
+        let cached = m2.join(&rel);
+        fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        let payload = b"prov-jar-bytes";
+        fs::write(&cached, payload).unwrap();
+        let sha = sha256_bytes(payload);
+        let lock = base.join("rbuild.lock");
+        let artifact = ResolvedArtifact {
+            group: "com.example".to_string(),
+            artifact: "foo".to_string(),
+            version: "1.0".to_string(),
+            ext: "jar".to_string(),
+            url: url.to_string(),
+            sha256: sha.clone(),
+            local_path: cached.clone(),
+            checksum_source: "sidecar-sha256".to_string(),
+        };
+        write_lockfile(&lock, "testkey", std::slice::from_ref(&artifact)).unwrap();
+        let text = fs::read_to_string(&lock).unwrap();
+        assert!(
+            text.starts_with("# rbuild-lock-v2 roots=testkey\n"),
+            "{text}"
+        );
+        assert!(text.trim_end().ends_with("|sidecar-sha256"), "{text}");
+        assert!(lockfile_roots_key_matches(&lock, "testkey"));
+
+        let loaded =
+            try_load_lockfile(&lock, "testkey", &m2, None, true, None, false).expect("v2 load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].checksum_source, "sidecar-sha256");
+        // Strict mode accepts a verified provenance.
+        let strict_ok = try_load_lockfile(&lock, "testkey", &m2, None, true, None, true)
+            .expect("v2 strict load");
+        assert_eq!(strict_ok[0].checksum_source, "sidecar-sha256");
+
+        // Legacy v1 lockfiles (4 columns) still load, tagged legacy, but fail strict mode.
+        let legacy =
+            format!("# rbuild-lock-v1 roots=testkey\ncom.example:foo=1.0|{url}|{sha}|jar\n");
+        fs::write(&lock, legacy).unwrap();
+        assert!(lockfile_roots_key_matches(&lock, "testkey"));
+        let loaded =
+            try_load_lockfile(&lock, "testkey", &m2, None, true, None, false).expect("v1 load");
+        assert_eq!(loaded[0].checksum_source, CHECKSUM_SOURCE_LEGACY_LOCKFILE);
+        let err = try_load_lockfile(&lock, "testkey", &m2, None, true, None, true)
+            .expect_err("strict must reject legacy provenance");
+        assert!(err.contains("--require-checksums"), "{err}");
+
+        // Unknown provenance values are rejected, never silently trusted.
+        let bogus = format!(
+            "# rbuild-lock-v2 roots=testkey\ncom.example:foo=1.0|{url}|{sha}|jar|made-up\n"
+        );
+        fs::write(&lock, bogus).unwrap();
+        let err = try_load_lockfile(&lock, "testkey", &m2, None, true, None, false)
+            .expect_err("bogus provenance");
+        assert!(err.contains("provenance"), "{err}");
+
+        assert!(valid_checksum_source("module-sha1"));
+        assert!(!valid_checksum_source("sha256"));
+        assert!(!valid_checksum_source(""));
+        let unverified = ResolvedArtifact {
+            checksum_source: CHECKSUM_SOURCE_UNVERIFIED.to_string(),
+            ..artifact.clone()
+        };
+        assert!(enforce_require_checksums(&[unverified], false).is_ok());
+        let unverified2 = ResolvedArtifact {
+            checksum_source: CHECKSUM_SOURCE_UNVERIFIED.to_string(),
+            ..artifact.clone()
+        };
+        let err = enforce_require_checksums(&[unverified2], true).expect_err("strict");
+        assert!(err.contains("--require-checksums"), "{err}");
+        assert!(enforce_require_checksums(&[artifact], true).is_ok());
+        let _ = fs::remove_dir_all(&base);
     }
 }

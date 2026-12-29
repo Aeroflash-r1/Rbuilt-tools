@@ -37,7 +37,7 @@ use crate::plugins::{
     generate_google_services_xml, resolve_google_services_json, resolve_module_compiler_plugins,
     run_build_hooks,
 };
-use crate::resolver::{resolve_dependencies_with_excludes, VariantPlatform};
+use crate::resolver::{resolve_dependencies_with_excludes_require, VariantPlatform};
 use crate::ui::{fmt_bytes, format_command_failure, LiveProgress};
 use crate::versions::{cpu_worker_count, jvm_heap_arg_for, JvmHeapProfile};
 use crate::view_binding::{classpath_has_androidx_viewbinding, generate_view_bindings};
@@ -57,6 +57,9 @@ pub struct BuildOptions<'a> {
     pub compose_reports_dir: Option<&'a Path>,
     /// Allow project-local plugin packs to run shell hooks / custom bytecode transforms.
     pub allow_hooks: bool,
+    /// Fail the build if any resolved artifact lacks a verifiable checksum
+    /// (`--require-checksums` / `RBUILD_REQUIRE_CHECKSUMS=1`).
+    pub require_checksums: bool,
 }
 
 pub struct StageReport {
@@ -1349,6 +1352,68 @@ fn validate_cli_text_arg(value: &str, what: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Removes project-defined shell hooks and custom bytecode transforms when
+/// `--allow-hooks` / `RBUILD_ALLOW_HOOKS=1` was not passed, returning the
+/// filtered workspace plus one warning per skipped entry.
+fn gate_config_exec_surfaces(
+    ws: &WorkspaceConfig,
+    allow_hooks: bool,
+) -> (WorkspaceConfig, Vec<String>) {
+    if allow_hooks {
+        return (ws.clone(), Vec::new());
+    }
+    let mut gated = ws.clone();
+    let mut warnings = Vec::new();
+    for cmd in gated.pre_build.drain(..) {
+        if !cmd.trim().is_empty() {
+            warnings.push(format!(
+                "workspace pre_build hook skipped (pass --allow-hooks to run): {cmd}"
+            ));
+        }
+    }
+    for cmd in gated.post_build.drain(..) {
+        if !cmd.trim().is_empty() {
+            warnings.push(format!(
+                "workspace post_build hook skipped (pass --allow-hooks to run): {cmd}"
+            ));
+        }
+    }
+    for m in &mut gated.modules {
+        for cmd in m.pre_build.drain(..) {
+            if !cmd.trim().is_empty() {
+                warnings.push(format!(
+                    "module '{}' pre_build hook skipped (pass --allow-hooks to run): {cmd}",
+                    m.name
+                ));
+            }
+        }
+        for cmd in m.post_build.drain(..) {
+            if !cmd.trim().is_empty() {
+                warnings.push(format!(
+                    "module '{}' post_build hook skipped (pass --allow-hooks to run): {cmd}",
+                    m.name
+                ));
+            }
+        }
+        let mut kept_transforms = Vec::new();
+        for tr in m.bytecode_transforms.drain(..) {
+            if tr.trim().is_empty() {
+                continue;
+            }
+            if tr.trim().eq_ignore_ascii_case("hilt") {
+                kept_transforms.push(tr);
+            } else {
+                warnings.push(format!(
+                    "module '{}' bytecode transform skipped (pass --allow-hooks to run): {tr}",
+                    m.name
+                ));
+            }
+        }
+        m.bytecode_transforms = kept_transforms;
+    }
+    (gated, warnings)
+}
+
 pub fn build_workspace_target(
     ws: &WorkspaceConfig,
     project_dir: &Path,
@@ -1391,8 +1456,14 @@ fn build_workspace_target_inner(
     let mut warnings = Vec::new();
     let build_type = opts.build_type;
 
+    // Project-defined exec surfaces (workspace/module `[hooks]` and shell
+    // `bytecode_transforms` in rbuild.toml) share the same opt-in gate as
+    // project-local plugin packs. The built-in `hilt` transform is pure Rust
+    // and always allowed.
+    let (raw_ws, hook_warnings) = gate_config_exec_surfaces(ws, opts.allow_hooks);
     let (expanded_ws, plugin_warnings) =
-        expand_workspace_plugins_with_options(ws, project_dir, opts.allow_hooks);
+        expand_workspace_plugins_with_options(&raw_ws, project_dir, opts.allow_hooks);
+    warnings.extend(hook_warnings);
     warnings.extend(plugin_warnings);
     let ws = &expanded_ws;
 
@@ -1578,7 +1649,7 @@ fn build_workspace_target_inner(
         ui.start_stage("resolve dependencies");
         let progress_sink = ui.detail_sink();
         let lockfile = project_dir.join("rbuild.lock");
-        let resolved = resolve_dependencies_with_excludes(
+        let resolved = resolve_dependencies_with_excludes_require(
             &ext_roots,
             &excludes,
             &repos,
@@ -1588,7 +1659,17 @@ fn build_workspace_target_inner(
             opts.offline,
             VariantPlatform::Android,
             Some(&progress_sink),
+            opts.require_checksums,
         )?;
+        let unverified_count = resolved
+            .iter()
+            .filter(|a| a.checksum_source == "unverified" || a.checksum_source == "legacy-lockfile")
+            .count();
+        if unverified_count > 0 {
+            warnings.push(format!(
+                "{unverified_count} artifact(s) loaded without checksum verification (see details above; pass --require-checksums to fail)"
+            ));
+        }
         let aar_count = resolved.iter().filter(|a| a.ext == "aar").count();
         let jar_count = resolved.iter().filter(|a| a.ext == "jar").count();
         let dur = t.elapsed();
@@ -4963,6 +5044,7 @@ shrink = true
             signing_override: Some(&signing),
             compose_reports_dir: None,
             allow_hooks: false,
+            require_checksums: false,
         };
         let debug_res = build_workspace_target(&ws, &proj, "app", debug_opts, &tc, &cas, &out_dir)
             .expect("debug fixture build");
@@ -4990,6 +5072,7 @@ shrink = true
             signing_override: Some(&signing),
             compose_reports_dir: None,
             allow_hooks: false,
+            require_checksums: false,
         };
         let min_res = build_workspace_target(&ws, &proj, "app", min_opts, &tc, &cas, &out_dir)
             .expect("minified fixture build");
@@ -5052,5 +5135,47 @@ shrink = true
         std::env::remove_var(&store_env);
         std::env::remove_var(&key_env);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn config_hooks_and_custom_transforms_require_allow_hooks() {
+        let toml = r#"[workspace]
+name = "demo"
+[hooks]
+pre_build = ["echo ws"]
+post_build = ["echo ws-post"]
+[modules.app]
+type = "app"
+package = "com.example.demo"
+pre_build = ["echo app"]
+post_build = ["echo app-post"]
+bytecode_transforms = ["hilt", "sh custom.sh"]
+"#;
+        let ws = crate::config::parse_workspace_toml(
+            toml,
+            Path::new("/tmp/proj"),
+            Path::new("rbuild.toml"),
+        )
+        .expect("parse");
+        let (gated, warnings) = gate_config_exec_surfaces(&ws, false);
+        assert!(gated.pre_build.is_empty());
+        assert!(gated.post_build.is_empty());
+        assert!(gated.modules[0].pre_build.is_empty());
+        assert!(gated.modules[0].post_build.is_empty());
+        assert_eq!(
+            gated.modules[0].bytecode_transforms,
+            vec!["hilt".to_string()]
+        );
+        assert_eq!(warnings.len(), 5);
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("workspace pre_build hook skipped")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("module 'app' bytecode transform skipped")));
+        let (allowed, allowed_warnings) = gate_config_exec_surfaces(&ws, true);
+        assert!(allowed_warnings.is_empty());
+        assert_eq!(allowed.pre_build, vec!["echo ws".to_string()]);
+        assert_eq!(allowed.modules[0].bytecode_transforms.len(), 2);
     }
 }

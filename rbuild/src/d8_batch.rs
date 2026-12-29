@@ -148,16 +148,30 @@ import java.util.concurrent.atomic.AtomicLong;
 public class RbuildD8Daemon {
     private static final Object REQUEST_LOCK = new Object();
 
+    private static boolean tokenEquals(String expected, String actual) {
+        if (expected == null || actual == null) return false;
+        return java.security.MessageDigest.isEqual(
+            expected.getBytes(StandardCharsets.UTF_8),
+            actual.getBytes(StandardCharsets.UTF_8));
+    }
+
     public static void main(String[] args) throws Exception {
-        if (args.length < 5) {
-            System.err.println("usage: RbuildD8Daemon <stateFile> <token> <btVersion> <threads> <idleSecs>");
+        if (args.length < 4) {
+            System.err.println("usage: RbuildD8Daemon <stateFile> <btVersion> <threads> <idleSecs>");
             System.exit(2);
         }
         Path stateFile = Paths.get(args[0]);
-        String token = args[1];
-        String btVersion = args[2];
-        int threads = Math.max(1, Integer.parseInt(args[3]));
-        long idleMillis = Long.parseLong(args[4]) * 1000L;
+        String btVersion = args[1];
+        int threads = Math.max(1, Integer.parseInt(args[2]));
+        long idleMillis = Long.parseLong(args[3]) * 1000L;
+        // Auth token arrives on stdin so it never appears in argv / /proc/<pid>/cmdline.
+        String tokenLine = new BufferedReader(
+            new InputStreamReader(System.in, StandardCharsets.UTF_8)).readLine();
+        if (tokenLine == null || tokenLine.trim().isEmpty()) {
+            System.err.println("RbuildD8Daemon: missing auth token on stdin");
+            System.exit(2);
+        }
+        final String token = tokenLine.trim();
 
         ServerSocket server = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
         server.setSoTimeout(2000);
@@ -168,17 +182,31 @@ public class RbuildD8Daemon {
             Files.createDirectories(stateFile.getParent());
         }
         Path stateTmp = stateFile.resolveSibling(stateFile.getFileName().toString() + ".tmp." + pid);
-        Files.writeString(stateTmp, port + "\n" + pid + "\n" + token + "\n" + btVersion + "\nproto=7\n", StandardCharsets.UTF_8);
+        Files.deleteIfExists(stateTmp);
+        try {
+            Files.createFile(stateTmp, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
+        } catch (UnsupportedOperationException e) {
+            Files.createFile(stateTmp);
+        }
         try {
             Files.setPosixFilePermissions(
                 stateTmp,
                 java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")
             );
         } catch (Throwable ignored) {}
+        Files.writeString(stateTmp, port + "\n" + pid + "\n" + token + "\n" + btVersion + "\nproto=7\n", StandardCharsets.UTF_8,
+            java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+            java.nio.file.StandardOpenOption.WRITE);
         try {
             Files.move(stateTmp, stateFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } catch (Throwable ignored) {
-            Files.move(stateTmp, stateFile, StandardCopyOption.REPLACE_EXISTING);
+        } catch (Throwable e) {
+            try {
+                Files.move(stateTmp, stateFile, StandardCopyOption.REPLACE_EXISTING);
+            } catch (Throwable e2) {
+                Files.deleteIfExists(stateTmp);
+                throw e2;
+            }
         }
 
         ExecutorService pool = Executors.newFixedThreadPool(threads);
@@ -212,7 +240,7 @@ public class RbuildD8Daemon {
                         OutputStream out = s.getOutputStream();
 
                         String reqToken = br.readLine();
-                        if (!token.equals(reqToken)) {
+                        if (!tokenEquals(token, reqToken)) {
                             sendResp(out, 1, "unauthorized");
                             return;
                         }
@@ -510,12 +538,37 @@ fn read_state(cache_root: &Path) -> Option<D8DaemonState> {
     })
 }
 
+fn token_eq_constant_time(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 fn generate_token() -> String {
-    let mut seed = Vec::with_capacity(64);
+    use std::hash::{BuildHasher, Hasher};
+    let mut seed = Vec::with_capacity(128);
     if let Ok(mut f) = fs::File::open("/dev/urandom") {
         let mut buf = [0u8; 32];
         if f.read_exact(&mut buf).is_ok() {
             seed.extend_from_slice(&buf);
+        }
+    }
+    if seed.is_empty() {
+        if let Ok(uuid) = fs::read_to_string("/proc/sys/kernel/random/uuid") {
+            seed.extend_from_slice(uuid.trim().as_bytes());
+        }
+        if let Ok(mut f) = fs::File::open("/dev/random") {
+            let mut buf = [0u8; 16];
+            if f.read_exact(&mut buf).is_ok() {
+                seed.extend_from_slice(&buf);
+            }
         }
     }
     let nanos = SystemTime::now()
@@ -523,7 +576,14 @@ fn generate_token() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     seed.extend_from_slice(&nanos.to_le_bytes());
+    let stack_marker = 0u8;
+    let stack_addr = &stack_marker as *const u8 as usize;
+    seed.extend_from_slice(&stack_addr.to_le_bytes());
     seed.extend_from_slice(&std::process::id().to_le_bytes());
+    seed.extend_from_slice(format!("{:?}", thread::current().id()).as_bytes());
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write(&seed);
+    seed.extend_from_slice(&hasher.finish().to_le_bytes());
     sha256_bytes(&seed)[..32].to_string()
 }
 
@@ -669,15 +729,22 @@ pub fn ensure_d8_daemon_running(
         .arg(&cp)
         .arg("RbuildD8Daemon")
         .arg(&sp)
-        .arg(&token)
         .arg(&toolchain.build_tools_version)
         .arg(threads.to_string())
         .arg(daemon_idle_secs().to_string())
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err))
         .spawn()
         .map_err(|e| format!("failed to spawn D8/Sign daemon: {e}"))?;
+    // Pass the auth token on stdin (never argv) and close the pipe.
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = writeln!(stdin, "{token}") {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("failed to pass auth token to D8/Sign daemon: {e}"));
+        }
+    }
 
     let deadline = Instant::now() + Duration::from_secs(15);
     // Poll fast at first (the state file is usually written within a few ms),
@@ -685,7 +752,7 @@ pub fn ensure_d8_daemon_running(
     let mut poll_ms = 20u64;
     while Instant::now() < deadline {
         if let Some(st) = d8_daemon_status(cache_root) {
-            if st.token == token {
+            if token_eq_constant_time(&st.token, &token) {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;

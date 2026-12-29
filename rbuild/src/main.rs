@@ -50,7 +50,7 @@ use init::{init_project, InitOptions};
 use kt_daemon::{daemon_status, ensure_daemon_running, stop_daemon};
 use manifest::validate_manifest;
 use pipeline::{build_workspace_target, BuildOptions, BuildResult};
-use resolver::{resolve_dependencies_with_excludes, VariantPlatform};
+use resolver::{resolve_dependencies_with_excludes_require, VariantPlatform};
 use test_runner::run_unit_tests;
 use timings::write_chrome_trace;
 use watch::snapshot_workspace;
@@ -78,6 +78,7 @@ struct CliArgs {
     no_cache: bool,
     no_daemon: bool,
     allow_hooks: bool,
+    require_checksums: bool,
     offline: bool,
     remote_cache: Option<String>,
     remote_cache_push: bool,
@@ -237,15 +238,19 @@ fn print_usage() {
         ),
         (
             "--allow-hooks",
-            "Allow project-local plugin packs to run shell hooks / bytecode transforms",
+            "Allow project-defined & project-local plugin shell hooks / transforms",
+        ),
+        (
+            "--require-checksums",
+            "Fail if any artifact lacks a verifiable checksum (RBUILD_REQUIRE_CHECKSUMS=1)",
         ),
         (
             "--remote-cache <url>",
-            "HTTP remote CAS base URL (RBUILD_REMOTE_CACHE)",
+            "HTTPS remote CAS base URL; HTTP only on loopback (RBUILD_REMOTE_CACHE)",
         ),
         (
             "--remote-cache-push",
-            "Upload local CAS misses to remote HTTP CAS",
+            "Upload local CAS misses to remote CAS",
         ),
         (
             "--compose-reports <dir>",
@@ -335,6 +340,8 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut no_cache = false;
     let mut no_daemon = false;
     let mut allow_hooks = env::var("RBUILD_ALLOW_HOOKS").is_ok_and(|v| v == "1" || v == "true");
+    let mut require_checksums =
+        env::var("RBUILD_REQUIRE_CHECKSUMS").is_ok_and(|v| v == "1" || v == "true");
     let mut offline = env::var("RBUILD_OFFLINE").is_ok_and(|v| v == "1" || v == "true");
     let mut remote_cache = env::var("RBUILD_REMOTE_CACHE")
         .ok()
@@ -400,6 +407,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             "--no-cache" => no_cache = true,
             "--no-daemon" => no_daemon = true,
             "--allow-hooks" => allow_hooks = true,
+            "--require-checksums" => require_checksums = true,
             "--offline" => offline = true,
             "--remote-cache" => {
                 i += 1;
@@ -529,6 +537,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                     no_cache,
                     no_daemon,
                     allow_hooks,
+                    require_checksums,
                     offline,
                     remote_cache,
                     remote_cache_push,
@@ -587,6 +596,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         no_cache,
         no_daemon,
         allow_hooks,
+        require_checksums,
         offline,
         remote_cache,
         remote_cache_push,
@@ -670,6 +680,7 @@ fn make_variant_opts<'a>(
         signing_override,
         compose_reports_dir: cli.compose_reports.as_deref(),
         allow_hooks: cli.allow_hooks,
+        require_checksums: cli.require_checksums,
     };
     Ok((opts, variant.label()))
 }
@@ -821,6 +832,11 @@ fn run() -> Result<(), String> {
     }
     let clean_cache = raw_args.iter().any(|a| a == "--cache");
     let cli = parse_args(&raw_args)?;
+    if cli.require_checksums {
+        // Propagate to host-side resolutions (KSP processors, compiler
+        // plugins, unit tests) that share this process's resolver.
+        env::set_var("RBUILD_REQUIRE_CHECKSUMS", "1");
+    }
 
     match cli.cmd.as_str() {
         "help" => {
@@ -1432,7 +1448,7 @@ fn run() -> Result<(), String> {
                     }
                 }
             }
-            let resolved = resolve_dependencies_with_excludes(
+            let resolved = resolve_dependencies_with_excludes_require(
                 &roots,
                 &excludes,
                 &repos,
@@ -1442,6 +1458,7 @@ fn run() -> Result<(), String> {
                 cli.offline,
                 VariantPlatform::Android,
                 None,
+                cli.require_checksums,
             )?;
             println!(
                 "{} Resolved {} artifact(s) -> {}",
@@ -1452,10 +1469,11 @@ fn run() -> Result<(), String> {
             for a in &resolved {
                 let coord = format!("{}:{}:{}", a.group, a.artifact, a.version);
                 println!(
-                    "  {} {:<4} {}",
+                    "  {} {:<4} {} {}",
                     st.bold(&coord),
                     st.dim(&format!("[{}]", a.ext)),
-                    st.dim(&a.sha256[..12])
+                    st.dim(&a.sha256[..12]),
+                    st.dim(&format!("[{}]", a.checksum_source))
                 );
             }
             Ok(())
@@ -1873,6 +1891,15 @@ mod tests {
         let hooks_cli = parse_args(&args(&["build", "demo", "--allow-hooks"]))
             .expect("--allow-hooks should parse");
         assert!(hooks_cli.allow_hooks);
+
+        // --require-checksums is a recognized build flag (default false,
+        // unless RBUILD_REQUIRE_CHECKSUMS=1 is set in the environment).
+        if std::env::var("RBUILD_REQUIRE_CHECKSUMS").is_err() {
+            assert!(!default_cli.require_checksums);
+        }
+        let strict_cli = parse_args(&args(&["build", "demo", "--require-checksums"]))
+            .expect("--require-checksums should parse");
+        assert!(strict_cli.require_checksums);
     }
 
     #[test]

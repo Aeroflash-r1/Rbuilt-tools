@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/Aeroflash-r1/Rbuilt-tools/security/advisories/new
+    about: Please do not open public issues for security problems — see SECURITY.md
+  - name: Discussions / questions
+    url: https://github.com/Aeroflash-r1/Rbuilt-tools/discussions
+    about: Usage questions and general discussion

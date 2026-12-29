@@ -9,12 +9,16 @@ pkg install -y git
 git clone https://github.com/Aeroflash-r1/Rbuilt-tools.git && cd Rbuilt-tools/rbuild && ./scripts/install-termux.sh
 ```
 
-Or use a prebuilt binary from [Releases](https://github.com/Aeroflash-r1/Rbuilt-tools/releases) (no Rust needed):
+Or use a prebuilt binary from [Releases](https://github.com/Aeroflash-r1/Rbuilt-tools/releases) (no Rust needed). Downloads are pinned to a version and verified against the published `SHA256SUMS` before installing (use `x86_64-linux-musl` instead of `aarch64-linux-musl` on x86_64 Linux):
 
 ```bash
 pkg install -y curl
-curl -fsSLO https://github.com/Aeroflash-r1/Rbuilt-tools/releases/latest/download/rbuild-aarch64-musl
-install -m 755 rbuild-aarch64-musl "$PREFIX/bin/rbuild"
+VER=1.2.1
+curl -fsSLO https://github.com/Aeroflash-r1/Rbuilt-tools/releases/download/v$VER/rbuild-$VER-aarch64-linux-musl.tar.gz
+curl -fsSLO https://github.com/Aeroflash-r1/Rbuilt-tools/releases/download/v$VER/SHA256SUMS
+grep "rbuild-$VER-aarch64-linux-musl.tar.gz" SHA256SUMS | sha256sum -c -
+tar xzf rbuild-$VER-aarch64-linux-musl.tar.gz
+install -m 755 rbuild-$VER-aarch64-linux-musl/rbuild "$PREFIX/bin/rbuild"
 ```
 
 Point `ANDROID_SDK_ROOT` to your Android SDK (`platforms/android-*` + `build-tools/*` containing `d8.jar` & `apksigner.jar`):
@@ -73,7 +77,7 @@ A catalog of ready-to-use declarative plugin packs lives in [`../plugins/`](../p
   post_build = ["ls -lh \"$RBUILD_ARTIFACT\""]
   ```
   Hook env vars: `RBUILD_PROJECT_DIR`, `RBUILD_OUT_DIR`, `RBUILD_MODULE`, `RBUILD_VARIANT`, `RBUILD_BUILD_TYPE`, `RBUILD_APPLICATION_ID`, `RBUILD_ARTIFACT`.
-  Project-local plugin packs (`<project>/plugins/`) only run their shell hooks and custom bytecode transforms when the build is invoked with `--allow-hooks` (or `RBUILD_ALLOW_HOOKS=1`); otherwise those entries are skipped with a warning.
+  **Trust gate:** all project-defined shell execution — workspace/module `[hooks]`, module shell `bytecode_transforms`, and project-local plugin-pack hooks/transforms — is skipped with a warning unless the build is invoked with `--allow-hooks` (or `RBUILD_ALLOW_HOOKS=1`). The built-in `hilt` bytecode transform is pure Rust and always allowed. Only build projects (and packs under `~/.config/rbuild/plugins` / `$RBUILD_PLUGINS_DIR`, which are trusted) whose hooks you intend to run.
 - **Compatibility note**: `rbuild` runs Kotlin compiler plugins, KSP2, `google-services.json`, and shell `[hooks]` natively. Dagger Hilt is supported without Gradle/AGP via the `plugins/hilt` pack (or `bytecode_transforms = ["hilt"]` + KSP `hilt-compiler`): rbuild injects Hilt's superclass-validation bypass KSP option, rewrites `@AndroidEntryPoint` / `@HiltAndroidApp` superclasses in a CAS-cached post-compile bytecode stage, and resolves KSP/compiler-plugin classpaths against standard-JVM variants. Arbitrary Gradle-only AGP transform plugins (e.g. Firebase Performance) are not run. Release ProGuard mappings are saved at `out/<module>-<variant>-mapping.txt`.
 
 ## Updating Android / Kotlin tools
@@ -112,5 +116,22 @@ Environment overrides: `RBUILD_KSP2_VERSION`, `RBUILD_JVM_TARGET`, `RBUILD_REPOS
 - **Shared cache**: Maven artifacts (`~/.cache/rbuild/m2`) and shared pre-dexed actions (`~/.cache/rbuild/actions`) are reused across projects. `rbuild clean --shared-cache` removes the whole shared cache. Automatic action-cache pruning keeps it under 2 GiB by default — tune with `RBUILD_SHARED_CACHE_MAX_MB` (`0` disables pruning).
 - **Runtime tuning**: `RBUILD_JVM_HEAP` (for example `1536m`), `RBUILD_MAX_WORKERS`, and `RBUILD_DAEMON_IDLE_SECS` (default `600`).
 - **Safe concurrency**: builds of the same output/variant, cache entry reads/writes, and daemon startup are serialized with OS-level advisory locks; daemon state files are written atomically with owner-only permissions.
-- **Remote CAS**: `--remote-cache <url>` / `RBUILD_REMOTE_CACHE` supports `RBUILD_REMOTE_CACHE_TOKEN` (sent as `Authorization: Bearer …`). Pulled entries are validated against a per-file SHA-256 manifest before being committed locally.
+- **Remote CAS (trusted builder)**: `--remote-cache <url>` / `RBUILD_REMOTE_CACHE` supports `RBUILD_REMOTE_CACHE_TOKEN` (sent as `Authorization: Bearer …`). URLs must use HTTPS; plain HTTP is accepted only for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`). Pulled entries are validated against a per-file SHA-256 manifest before being committed locally — but the manifest itself comes from the same remote, so a compromised/malicious cache can serve a self-consistent malicious entry. Treat any remote cache as a trusted builder you would trust to compile your code.
 - **Requires Rust 1.89+** to build (uses the standard library file-locking API).
+
+## Dependency checksums & lockfile provenance
+
+Every downloaded artifact is verified when a checksum is available: Gradle Module Metadata (`module-sha256`/`module-sha1`), repository `.sha256`/`.sha1` sidecars (`sidecar-sha256`/`sidecar-sha1`), or the SHA-256 recorded in `rbuild.lock` (`lockfile`). Artifacts with no verifiable checksum are reported loudly (per-artifact lines plus a summary count, and a build warning) with provenance `unverified`; `rbuild.lock` (format v2) records the provenance of every row (`group:artifact=version|url|sha256|ext|provenance`) — older v1 locks still load and are treated as `legacy-lockfile`.
+
+For strict, reproducible builds, pass `--require-checksums` (or set `RBUILD_REQUIRE_CHECKSUMS=1`): the resolution fails if any artifact is `unverified` or `legacy-lockfile`. Cached artifacts without a `.module` checksum are verified against repository sidecars in this mode; if an old lockfile blocks you, delete `rbuild.lock` and re-resolve. `rbuild deps <project> [--require-checksums]` prints each artifact's provenance.
+
+## `rbuild.toml` format (strict subset)
+
+`rbuild.toml` uses a strict, line-based TOML subset — not full TOML:
+
+- One `key = value` per line; `#` comments (outside strings) are allowed.
+- Sections: `[workspace]`, `[signing]`, `[hooks]`, `[modules.<name>]`, `[flavors.<name>]`, `[build_types.<name>]` (top-level keys before any section belong to the single implicit module).
+- Values: double-quoted strings (with `\"`, `\\`, `\n`, `\t` escapes), integers, booleans, and single-line arrays of double-quoted strings.
+- Unknown sections/keys, multiline strings/arrays, inline tables, and dotted keys are rejected with a `file:line` error.
+
+Note on SDK versions: `target_sdk` is manifest metadata (`uses-sdk`). Compilation uses `compile_sdk` when set, otherwise the highest installed platform — so samples may declare `target_sdk = 37` while building locally/CI against platform 36.

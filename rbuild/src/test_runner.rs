@@ -333,3 +333,93 @@ pub fn run_unit_tests(
 
     Ok(reports)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn module_at(project: &Path) -> ModuleConfig {
+        let toml = "name = \"demo\"\npackage = \"com.example.demo\"\n";
+        let mut ws =
+            crate::config::parse_workspace_toml(toml, project, &project.join("rbuild.toml"))
+                .expect("parse demo module");
+        ws.modules.remove(0)
+    }
+
+    fn tmp_project(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rbuild_test_runner_{}_{}_{tag}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/main/kotlin")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn find_test_dir_prefers_kotlin_then_java_then_none() {
+        let project = tmp_project("find");
+        let module = module_at(&project);
+
+        assert_eq!(find_test_dir(&module), None);
+
+        let java_test = project.join("src/test/java");
+        fs::create_dir_all(&java_test).unwrap();
+        assert_eq!(find_test_dir(&module), Some(java_test));
+
+        let kotlin_test = project.join("src/test/kotlin");
+        fs::create_dir_all(&kotlin_test).unwrap();
+        assert_eq!(find_test_dir(&module), Some(kotlin_test));
+
+        let _ = fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn find_test_dir_derives_from_custom_kotlin_dir() {
+        let project = tmp_project("custom");
+        let mut module = module_at(&project);
+        // Non-default layout: <project>/app/src/main/kotlin
+        let custom_main = project.join("app/src/main/kotlin");
+        fs::create_dir_all(&custom_main).unwrap();
+        module.kotlin_dir = custom_main;
+        let custom_test = project.join("app/src/test/kotlin");
+        fs::create_dir_all(&custom_test).unwrap();
+        assert_eq!(find_test_dir(&module), Some(custom_test));
+        let _ = fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn collect_files_recurses_and_filters_by_extension() {
+        let project = tmp_project("collect");
+        let root = project.join("src/test/kotlin/com/example");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("BTest.kt"), "class BTest").unwrap();
+        fs::write(root.join("ATest.kt"), "class ATest").unwrap();
+        fs::write(root.join("notes.txt"), "ignore").unwrap();
+        fs::write(root.join("sub/CTest.kt"), "class CTest").unwrap();
+        fs::write(root.join("sub/DTest.java"), "class DTest").unwrap();
+
+        let mut kt = Vec::new();
+        collect_files(&root, "kt", &mut kt).unwrap();
+        let names: Vec<String> = kt
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["ATest.kt", "BTest.kt", "CTest.kt"]);
+
+        let mut java = Vec::new();
+        collect_files(&root, "java", &mut java).unwrap();
+        assert_eq!(java.len(), 1);
+        assert!(java[0].ends_with("DTest.java"));
+
+        // Missing directory is an empty collection, not an error.
+        let mut missing = Vec::new();
+        collect_files(&project.join("does-not-exist"), "kt", &mut missing).unwrap();
+        assert!(missing.is_empty());
+        let _ = fs::remove_dir_all(&project);
+    }
+}

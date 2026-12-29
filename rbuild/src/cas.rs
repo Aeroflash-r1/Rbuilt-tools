@@ -469,7 +469,7 @@ impl CasCache {
         }
         if !remote_base_url_allowed(&remote.base_url) {
             eprintln!(
-                "warning: ignoring remote CAS URL with unsupported scheme (expected http:// or https://): {}",
+                "warning: ignoring remote CAS URL (expected https://, or http:// on loopback): {}",
                 remote.base_url
             );
             return false;
@@ -631,7 +631,7 @@ impl CasCache {
         let component = cas_key_component(key);
         if !remote_base_url_allowed(&remote.base_url) {
             eprintln!(
-                "warning: remote CAS push skipped for {component}: unsupported URL scheme (expected http:// or https://)"
+                "warning: remote CAS push skipped for {component}: unsupported URL (expected https://, or http:// on loopback)"
             );
             return;
         }
@@ -781,11 +781,81 @@ fn remote_cache_token() -> Option<String> {
 /// Upper bound for a single remote CAS ZIP (pull download and push upload).
 const MAX_REMOTE_CAS_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Only http(s) remote cache URLs are used; anything else (`file://`,
-/// `ftp://`, … accepted by curl) is rejected before any request is made.
+/// Returns the host portion of a URL authority (`host[:port]` or `[v6]:port`),
+/// rejecting empty hosts, userinfo tricks, and malformed ports.
+fn url_host(authority: &str) -> Option<&str> {
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let (v6, after) = rest.split_once(']')?;
+        if v6.is_empty() {
+            return None;
+        }
+        if !after.is_empty() {
+            let port = after.strip_prefix(':')?;
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+        }
+        Some(v6)
+    } else {
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (host_port, None),
+        };
+        if let Some(p) = port {
+            if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+        }
+        if host.is_empty() {
+            return None;
+        }
+        Some(host)
+    }
+}
+
+/// Only HTTPS remote cache URLs are used, plus plain HTTP for loopback hosts
+/// (`localhost`, `127.0.0.0/8`, `::1`) to support local proxy/test servers.
+/// Anything else (`file://`, `ftp://`, non-loopback `http://`, … accepted by
+/// curl) is rejected before any request is made.
 fn remote_base_url_allowed(base_url: &str) -> bool {
-    let lower = base_url.trim().to_ascii_lowercase();
-    lower.starts_with("https://") || lower.starts_with("http://")
+    let trimmed = base_url.trim();
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (scheme, rest) = if let Some(rest) = lower.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = lower.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return false;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() {
+        return false;
+    }
+    let Some(host) = url_host(authority) else {
+        return false;
+    };
+    if scheme == "https" {
+        return true;
+    }
+    // Plain HTTP is only permitted for loopback hosts and must not carry userinfo.
+    if authority.contains('@') {
+        return false;
+    }
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+        || host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// A CAS key is normally a 64-char SHA-256 hex digest. Any other key is
@@ -1333,7 +1403,31 @@ mod tests {
         assert!(!remote_base_url_allowed("file:///tmp/x"));
         assert!(!remote_base_url_allowed("ftp://example.com/x"));
         assert!(remote_base_url_allowed("https://cache.example.com"));
+        assert!(remote_base_url_allowed(
+            "https://cache.example.com:8443/prefix"
+        ));
         assert!(remote_base_url_allowed("http://127.0.0.1:8080"));
+        assert!(remote_base_url_allowed("http://LOCALHOST:8080/base"));
+        assert!(remote_base_url_allowed("http://[::1]:9000"));
+        assert!(remote_base_url_allowed("http://127.5.6.7"));
+        // Plain HTTP is restricted to loopback hosts; userinfo lookalikes are rejected.
+        for bad in [
+            "http://example.com",
+            "http://192.168.1.10:8080",
+            "http://10.0.0.1",
+            "http://127.0.0.1.evil.example",
+            "http://localhost@evil.example",
+            "http://localhost.evil.example",
+            "http://[::2]:8080",
+            "https://",
+            "https:///path",
+            "https://host:notaport",
+            "http://",
+            "https://cache.example.com/with space",
+            "",
+        ] {
+            assert!(!remote_base_url_allowed(bad), "should reject {bad:?}");
+        }
         assert_eq!(
             curl_header_config("tok123").as_deref(),
             Some("header = \"Authorization: Bearer tok123\"\n")

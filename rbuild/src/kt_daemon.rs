@@ -59,16 +59,30 @@ public class RbuildKtDaemon {
         }
     }
 
+    private static boolean tokenEquals(String expected, String actual) {
+        if (expected == null || actual == null) return false;
+        return java.security.MessageDigest.isEqual(
+            expected.getBytes(StandardCharsets.UTF_8),
+            actual.getBytes(StandardCharsets.UTF_8));
+    }
+
     public static void main(String[] args) throws Exception {
-        if (args.length < 4) {
-            System.err.println("usage: RbuildKtDaemon <stateFile> <token> <fingerprint> <idleSecs>");
+        if (args.length < 3) {
+            System.err.println("usage: RbuildKtDaemon <stateFile> <fingerprint> <idleSecs>");
             System.exit(2);
         }
         System.setProperty("kotlin.environment.keepalive", "true");
         Path stateFile = Paths.get(args[0]);
-        String token = args[1];
-        String fingerprint = args[2];
-        long idleMillis = Long.parseLong(args[3]) * 1000L;
+        String fingerprint = args[1];
+        long idleMillis = Long.parseLong(args[2]) * 1000L;
+        // Auth token arrives on stdin so it never appears in argv / /proc/<pid>/cmdline.
+        String tokenLine = new BufferedReader(
+            new InputStreamReader(System.in, StandardCharsets.UTF_8)).readLine();
+        if (tokenLine == null || tokenLine.trim().isEmpty()) {
+            System.err.println("RbuildKtDaemon: missing auth token on stdin");
+            System.exit(2);
+        }
+        final String token = tokenLine.trim();
 
         ServerSocket server = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
         server.setSoTimeout(2000);
@@ -80,17 +94,31 @@ public class RbuildKtDaemon {
         }
         String state = port + "\n" + pid + "\n" + token + "\n" + fingerprint + "\nproto=6\n";
         Path stateTmp = stateFile.resolveSibling(stateFile.getFileName().toString() + ".tmp." + pid);
-        Files.writeString(stateTmp, state, StandardCharsets.UTF_8);
+        Files.deleteIfExists(stateTmp);
+        try {
+            Files.createFile(stateTmp, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")));
+        } catch (UnsupportedOperationException e) {
+            Files.createFile(stateTmp);
+        }
         try {
             Files.setPosixFilePermissions(
                 stateTmp,
                 java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")
             );
         } catch (Throwable ignored) {}
+        Files.writeString(stateTmp, state, StandardCharsets.UTF_8,
+            java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+            java.nio.file.StandardOpenOption.WRITE);
         try {
             Files.move(stateTmp, stateFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } catch (Throwable ignored) {
-            Files.move(stateTmp, stateFile, StandardCopyOption.REPLACE_EXISTING);
+        } catch (Throwable e) {
+            try {
+                Files.move(stateTmp, stateFile, StandardCopyOption.REPLACE_EXISTING);
+            } catch (Throwable e2) {
+                Files.deleteIfExists(stateTmp);
+                throw e2;
+            }
         }
 
         AtomicBoolean running = new AtomicBoolean(true);
@@ -126,7 +154,7 @@ public class RbuildKtDaemon {
                         OutputStream out = s.getOutputStream();
 
                         String reqToken = br.readLine();
-                        if (!token.equals(reqToken)) {
+                        if (!tokenEquals(token, reqToken)) {
                             out.write("ERR\nunauthorized\n".getBytes(StandardCharsets.UTF_8));
                             out.flush();
                             return;
@@ -758,12 +786,39 @@ fn read_state(cache_root: &Path) -> Option<DaemonState> {
     })
 }
 
+fn token_eq_constant_time(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 fn generate_token() -> String {
-    let mut seed = Vec::with_capacity(64);
+    use std::hash::{BuildHasher, Hasher};
+    let mut seed = Vec::with_capacity(128);
     if let Ok(mut f) = fs::File::open("/dev/urandom") {
         let mut buf = [0u8; 32];
         if f.read_exact(&mut buf).is_ok() {
             seed.extend_from_slice(&buf);
+        }
+    }
+    // Additional entropy sources strengthen the fallback when /dev/urandom is
+    // unavailable (e.g. restricted containers / sandboxes).
+    if seed.is_empty() {
+        if let Ok(uuid) = fs::read_to_string("/proc/sys/kernel/random/uuid") {
+            seed.extend_from_slice(uuid.trim().as_bytes());
+        }
+        if let Ok(mut f) = fs::File::open("/dev/random") {
+            let mut buf = [0u8; 16];
+            if f.read_exact(&mut buf).is_ok() {
+                seed.extend_from_slice(&buf);
+            }
         }
     }
     let nanos = SystemTime::now()
@@ -771,7 +826,14 @@ fn generate_token() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     seed.extend_from_slice(&nanos.to_le_bytes());
+    let stack_marker = 0u8;
+    let stack_addr = &stack_marker as *const u8 as usize;
+    seed.extend_from_slice(&stack_addr.to_le_bytes());
     seed.extend_from_slice(&std::process::id().to_le_bytes());
+    seed.extend_from_slice(format!("{:?}", thread::current().id()).as_bytes());
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write(&seed);
+    seed.extend_from_slice(&hasher.finish().to_le_bytes());
     sha256_bytes(&seed)[..32].to_string()
 }
 
@@ -983,15 +1045,22 @@ pub fn ensure_daemon_running(
         .arg(cp)
         .arg("RbuildKtDaemon")
         .arg(&sp)
-        .arg(&token)
         .arg(&toolchain.kotlinc_fingerprint)
         .arg(daemon_idle_secs().to_string())
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn Kotlin daemon: {e}"))?;
+    // Pass the auth token on stdin (never argv) and close the pipe.
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = writeln!(stdin, "{token}") {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("failed to pass auth token to Kotlin daemon: {e}"));
+        }
+    }
 
     let deadline = Instant::now() + Duration::from_secs(30);
     // Poll fast at first (daemon usually becomes ready within a few ms of
@@ -999,7 +1068,7 @@ pub fn ensure_daemon_running(
     let mut poll_ms = 20u64;
     while Instant::now() < deadline {
         if let Some(st) = daemon_status(cache_root) {
-            if st.token == token {
+            if token_eq_constant_time(&st.token, &token) {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;

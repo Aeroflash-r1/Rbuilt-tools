@@ -1,0 +1,40 @@
+name: Bug report
+description: Report a problem building with rbuild
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    attributes:
+      label: Summary
+      description: What happened, and what did you expect instead?
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: rbuild version
+      description: Output of `rbuild --version`
+      placeholder: e.g. rbuild 1.2.1 (linux/aarch64)
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Exact command
+      description: The full command line you ran
+      placeholder: e.g. rbuild build my-app --release
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Environment
+      description: OS/Termux, JDK, kotlinc, Android SDK (platforms + build-tools) versions
+      placeholder: Output of `rbuild doctor` is ideal (paste as text, no secrets)
+  - type: textarea
+    attributes:
+      label: Reproduction
+      description: Minimal rbuild.toml + sources that reproduce the problem (remove keystores/passwords!)
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Logs
+      description: Relevant build output / error messages, verbatim

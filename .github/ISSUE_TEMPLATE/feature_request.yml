@@ -1,0 +1,25 @@
+name: Feature request
+description: Suggest an enhancement for rbuild
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    attributes:
+      label: Problem
+      description: What are you trying to do that rbuild currently cannot (or makes painful)?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Proposed solution
+      description: The API/flag/config you would like, with an example if possible
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you tried, and why they are not enough
+  - type: textarea
+    attributes:
+      label: Additional context
+      description: Links to Gradle/AGP behaviour, docs, or related issues

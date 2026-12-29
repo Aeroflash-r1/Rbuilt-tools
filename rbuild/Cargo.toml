@@ -1,10 +1,10 @@
 [package]
 name = "rbuild"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
-description = "Lightweight pure-Rust Android & Wear OS build system (v1.2.0: init scaffolding, reproducible APKs/AABs, NDK/KSP/Compose/R8/Hilt, Termux ARM64)"
+description = "Lightweight pure-Rust Android & Wear OS build system (v1.2.1: init scaffolding, reproducible APKs/AABs, NDK/KSP/Compose/R8/Hilt, Termux ARM64)"
 
 [[bin]]
 name = "rbuild"

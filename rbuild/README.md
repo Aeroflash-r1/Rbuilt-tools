@@ -65,6 +65,7 @@ A catalog of ready-to-use declarative plugin packs lives in [`../plugins/`](../p
   post_build = ["ls -lh \"$RBUILD_ARTIFACT\""]
   ```
   Hook env vars: `RBUILD_PROJECT_DIR`, `RBUILD_OUT_DIR`, `RBUILD_MODULE`, `RBUILD_VARIANT`, `RBUILD_BUILD_TYPE`, `RBUILD_APPLICATION_ID`, `RBUILD_ARTIFACT`.
+  Project-local plugin packs (`<project>/plugins/`) only run their shell hooks and custom bytecode transforms when the build is invoked with `--allow-hooks` (or `RBUILD_ALLOW_HOOKS=1`); otherwise those entries are skipped with a warning.
 - **Compatibility note**: `rbuild` runs Kotlin compiler plugins, KSP2, `google-services.json`, and shell `[hooks]` natively, but does **not** run Gradle-only AGP bytecode transform plugins (such as Hilt's Gradle plugin or Firebase Performance). For DI, use pure Dagger, Koin, or manual `AppContainer`; release ProGuard mappings are saved at `out/<module>-<variant>-mapping.txt`.
 
 ## Updating Android / Kotlin tools

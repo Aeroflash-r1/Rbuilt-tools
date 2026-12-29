@@ -29,6 +29,8 @@ compiler_plugins = ["build-info"]
 
 Discovery order is `~/.config/rbuild/plugins` → `$RBUILD_PLUGINS_DIR` → `<project>/plugins` (later sources override earlier ones with the same ID). Run `rbuild plugins my-app` to see discovered packs.
 
+Project-local packs (found under `<project>/plugins/`) are treated as untrusted by default: their shell `pre_build` / `post_build` hooks and custom `bytecode_transforms` shell commands are skipped unless you opt in with `--allow-hooks` (or `RBUILD_ALLOW_HOOKS=1`). Their dependencies, compiler plugins, `plugin_args`, and the built-in `hilt` transform still apply. When a project-local pack shadows a plugin ID from user config or `$RBUILD_PLUGINS_DIR`, rbuild prints a warning.
+
 ## Create a new pack
 
 ```bash

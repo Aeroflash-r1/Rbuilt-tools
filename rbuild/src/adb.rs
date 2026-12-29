@@ -1,6 +1,83 @@
 use std::path::Path;
 use std::process::Command;
 
+/// Validates an Android application ID / package name: two or more
+/// dot-separated Java-style identifiers. This prevents shell metacharacters
+/// or whitespace from ever reaching `adb shell`.
+pub fn validate_package_name(package: &str) -> Result<(), String> {
+    if package.is_empty() || package.len() > 255 {
+        return Err(format!(
+            "invalid package name '{package}': must be 1..=255 characters"
+        ));
+    }
+    let segments: Vec<&str> = package.split('.').collect();
+    if segments.len() < 2 {
+        return Err(format!(
+            "invalid package name '{package}': expected at least two dot-separated segments"
+        ));
+    }
+    for seg in &segments {
+        let mut chars = seg.chars();
+        let Some(first) = chars.next() else {
+            return Err(format!("invalid package name '{package}': empty segment"));
+        };
+        if !(first.is_ascii_alphabetic() || first == '_')
+            || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(format!(
+                "invalid package name '{package}': invalid segment '{seg}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates an activity/component name as found in the manifest:
+/// relative (`.MainActivity`), fully-qualified (`com.x.MainActivity`), or bare
+/// (`MainActivity`), optionally with `$` inner classes. Only safe identifier
+/// characters are allowed.
+pub fn validate_activity_name(activity: &str) -> Result<(), String> {
+    if activity.is_empty() || activity.len() > 255 {
+        return Err(format!(
+            "invalid activity name '{activity}': must be 1..=255 characters"
+        ));
+    }
+    if !activity
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '$'))
+    {
+        return Err(format!(
+            "invalid activity name '{activity}': contains unsafe characters"
+        ));
+    }
+    let rest = activity.strip_prefix('.').unwrap_or(activity);
+    if rest.is_empty() || rest.split('.').any(|seg| seg.is_empty()) {
+        return Err(format!("invalid activity name '{activity}'"));
+    }
+    Ok(())
+}
+
+/// Detects device-side adb failures that still exit 0, e.g.
+/// `Failure [INSTALL_FAILED_...]` or `Error: Activity class ... does not exist.`
+pub fn adb_failure_line(combined: &str) -> Option<String> {
+    for line in combined.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.contains("Failure [")
+            || t.starts_with("Error:")
+            || t.starts_with("Error type ")
+            || t.starts_with("** Error:")
+            || t.contains("No activities found")
+            || t.contains("Monkey aborted")
+        {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
 fn find_adb() -> Result<String, String> {
     if let Ok(out) = Command::new("adb").arg("version").output() {
         if out.status.success() {
@@ -56,15 +133,20 @@ pub fn install_apk(apk_path: &Path) -> Result<String, String> {
     if !out.status.success() {
         return Err(format!("adb install failed:\n{combined}"));
     }
+    if let Some(line) = adb_failure_line(&combined) {
+        return Err(format!("adb install failed ({line}):\n{combined}"));
+    }
     Ok(format!("installed on {serial}: {}", combined.trim()))
 }
 
 pub fn launch_app(aapt2: &Path, apk_path: &Path, package: &str) -> Result<String, String> {
+    validate_package_name(package)?;
     let adb = find_adb()?;
     let serial = ensure_device_connected(&adb)?;
 
     let activity = detect_launchable_activity(aapt2, apk_path);
     let out = if let Some(act) = activity {
+        validate_activity_name(&act)?;
         let component = if act.starts_with('.') || act.contains('.') {
             format!("{package}/{act}")
         } else {
@@ -99,6 +181,9 @@ pub fn launch_app(aapt2: &Path, apk_path: &Path, package: &str) -> Result<String
     if !out.status.success() {
         return Err(format!("failed to launch {package}:\n{combined}"));
     }
+    if let Some(line) = adb_failure_line(&combined) {
+        return Err(format!("failed to launch {package} ({line}):\n{combined}"));
+    }
     Ok(format!("launched {package} on {serial}"))
 }
 
@@ -123,4 +208,74 @@ fn detect_launchable_activity(aapt2: &Path, apk_path: &Path) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_package_and_activity_identifiers() {
+        for ok in ["com.example.app", "dev.rbuild.hello", "com.example.my_app2"] {
+            assert!(validate_package_name(ok).is_ok(), "expected valid: {ok}");
+        }
+        for bad in [
+            "",
+            "app",
+            "com..app",
+            ".com.app",
+            "com.app.",
+            "com.example-app",
+            "com.1app",
+            "com.example.app;rm -rf /",
+            "com.example.app\n",
+            "com.example.app --x",
+        ] {
+            assert!(
+                validate_package_name(bad).is_err(),
+                "expected rejection: {bad:?}"
+            );
+        }
+        for ok in [
+            ".MainActivity",
+            "com.example.MainActivity",
+            "MainActivity",
+            "MainActivity$Inner",
+        ] {
+            assert!(validate_activity_name(ok).is_ok(), "expected valid: {ok}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..Main",
+            "Main Activity",
+            "Main;rm -rf /",
+            "Main\n",
+            "a..b",
+            "-Main",
+            "com.example.MainActivity --es x y",
+        ] {
+            assert!(
+                validate_activity_name(bad).is_err(),
+                "expected rejection: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_adb_failure_text_even_on_zero_exit() {
+        assert!(adb_failure_line("Success\n").is_none());
+        assert!(adb_failure_line("Starting: Intent { cmp=com.a/.Main }\n").is_none());
+        assert!(adb_failure_line("Performing Streamed Install\nSuccess").is_none());
+        assert!(adb_failure_line("Failure [INSTALL_FAILED_VERSION_DOWNGRADE]").is_some());
+        assert!(adb_failure_line(
+            "Error type 3\nError: Activity class {com.a/com.a.Main} does not exist."
+        )
+        .is_some());
+        assert!(
+            adb_failure_line("** Error: Activity not started, unable to resolve Intent").is_some()
+        );
+        assert!(adb_failure_line("** No activities found to run, monkey aborted.").is_some());
+        assert!(adb_failure_line("Monkey aborted.").is_some());
+    }
 }

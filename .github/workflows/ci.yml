@@ -97,6 +97,30 @@ jobs:
           grep -q '\[ok\] build-info' "$RUNNER_TEMP/plugins.log"
           grep -q '\[ok\] compose-m3' "$RUNNER_TEMP/plugins.log"
 
+      - name: Verify project-local plugin hooks require --allow-hooks
+        run: |
+          P="$RUNNER_TEMP/rbuild-hooks-check"
+          rm -rf "$P"
+          cp -R rbuild/sample-app "$P"
+          mkdir -p "$P/plugins/local-hook"
+          cat > "$P/plugins/local-hook/rbuild-plugin.toml" <<'EOF'
+          [plugin]
+          id = "local-hook"
+          version = "1.0.0"
+          [hooks]
+          pre_build = ["sh ${PLUGIN_DIR}/hook.sh"]
+          EOF
+          cat > "$P/plugins/local-hook/hook.sh" <<'EOF'
+          echo ran >> "${RBUILD_PROJECT_DIR}/hook-ran.txt"
+          EOF
+          echo 'compiler_plugins = ["local-hook"]' >> "$P/rbuild.toml"
+          NO_COLOR=1 rbuild build "$P" --cache-dir "$RUNNER_TEMP/hooks-cas" --out "$RUNNER_TEMP/hooks-out" > "$RUNNER_TEMP/hooks1.log" 2>&1
+          grep -q 'pre_build hook skipped' "$RUNNER_TEMP/hooks1.log"
+          test ! -f "$P/hook-ran.txt"
+          NO_COLOR=1 rbuild build "$P" --allow-hooks --cache-dir "$RUNNER_TEMP/hooks-cas" --out "$RUNNER_TEMP/hooks-out" > "$RUNNER_TEMP/hooks2.log" 2>&1
+          test -f "$P/hook-ran.txt"
+          grep -q 'ran' "$P/hook-ran.txt"
+
       - name: Build and verify sample-app
         run: |
           rbuild build rbuild/sample-app

@@ -11,6 +11,16 @@ use crate::resolver::resolve_dependencies_offline;
 use crate::ui::format_command_failure;
 use crate::versions::{ecosystem_versions, user_config_dir, write_file_atomic};
 
+/// Where a declarative plugin pack was discovered from.
+/// Project-local packs live in the (potentially untrusted) project tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PluginSource {
+    #[default]
+    UserConfig,
+    EnvDir,
+    ProjectLocal,
+}
+
 /// Declarative plugin pack loaded from `rbuild-plugin.toml`.
 ///
 /// Plugins live in `<project>/plugins/<id>/`, `$RBUILD_PLUGINS_DIR/<id>/`, or
@@ -30,6 +40,7 @@ pub struct PluginManifest {
     pub post_build: Vec<String>,
     pub bytecode_transforms: Vec<String>,
     pub plugin_dir: PathBuf,
+    pub source: PluginSource,
 }
 
 impl PluginManifest {
@@ -225,15 +236,49 @@ pub fn parse_plugin_manifest(raw: &str, plugin_dir: &Path) -> Result<PluginManif
     Ok(pm)
 }
 
-fn scan_plugin_root(root: &Path, out: &mut BTreeMap<String, PluginManifest>) {
+fn insert_plugin_manifest(
+    pm: PluginManifest,
+    out: &mut BTreeMap<String, PluginManifest>,
+    warnings: &mut Vec<String>,
+) {
+    let id = pm.id.to_ascii_lowercase();
+    if pm.source == PluginSource::ProjectLocal {
+        if let Some(prev) = out.get(&id) {
+            if prev.source != PluginSource::ProjectLocal {
+                let prev_label = match prev.source {
+                    PluginSource::UserConfig => "user config",
+                    PluginSource::EnvDir => "RBUILD_PLUGINS_DIR",
+                    PluginSource::ProjectLocal => "project-local",
+                };
+                warnings.push(format!(
+                    "project-local plugin '{}' ({}) shadows global plugin '{}' from {} ({})",
+                    pm.id,
+                    pm.plugin_dir.display(),
+                    prev.id,
+                    prev_label,
+                    prev.plugin_dir.display()
+                ));
+            }
+        }
+    }
+    out.insert(id, pm);
+}
+
+fn scan_plugin_root(
+    root: &Path,
+    source: PluginSource,
+    out: &mut BTreeMap<String, PluginManifest>,
+    warnings: &mut Vec<String>,
+) {
     if !root.is_dir() {
         return;
     }
     let direct = root.join("rbuild-plugin.toml");
     if direct.is_file() {
         if let Ok(raw) = fs::read_to_string(&direct) {
-            if let Ok(pm) = parse_plugin_manifest(&raw, root) {
-                out.insert(pm.id.to_ascii_lowercase(), pm);
+            if let Ok(mut pm) = parse_plugin_manifest(&raw, root) {
+                pm.source = source;
+                insert_plugin_manifest(pm, out, warnings);
             }
         }
         return;
@@ -251,8 +296,9 @@ fn scan_plugin_root(root: &Path, out: &mut BTreeMap<String, PluginManifest>) {
         let mf = dir.join("rbuild-plugin.toml");
         if mf.is_file() {
             if let Ok(raw) = fs::read_to_string(&mf) {
-                if let Ok(pm) = parse_plugin_manifest(&raw, &dir) {
-                    out.insert(pm.id.to_ascii_lowercase(), pm);
+                if let Ok(mut pm) = parse_plugin_manifest(&raw, &dir) {
+                    pm.source = source;
+                    insert_plugin_manifest(pm, out, warnings);
                 }
             }
         }
@@ -261,18 +307,37 @@ fn scan_plugin_root(root: &Path, out: &mut BTreeMap<String, PluginManifest>) {
 
 /// Discovers declarative `rbuild-plugin.toml` packs from user config, `$RBUILD_PLUGINS_DIR`,
 /// and `<project_dir>/plugins/` (later sources override earlier ones with the same ID).
-pub fn discover_declarative_plugins(project_dir: &Path) -> BTreeMap<String, PluginManifest> {
+/// Also returns warnings, e.g. when a project-local pack shadows a global plugin ID.
+pub fn discover_declarative_plugins_with_warnings(
+    project_dir: &Path,
+) -> (BTreeMap<String, PluginManifest>, Vec<String>) {
     let mut found = BTreeMap::new();
+    let mut warnings = Vec::new();
     if let Some(cfg_dir) = user_config_dir() {
-        scan_plugin_root(&cfg_dir.join("plugins"), &mut found);
+        scan_plugin_root(
+            &cfg_dir.join("plugins"),
+            PluginSource::UserConfig,
+            &mut found,
+            &mut warnings,
+        );
     }
     if let Some(env_dirs) = std::env::var_os("RBUILD_PLUGINS_DIR") {
         for p in std::env::split_paths(&env_dirs) {
-            scan_plugin_root(&p, &mut found);
+            scan_plugin_root(&p, PluginSource::EnvDir, &mut found, &mut warnings);
         }
     }
-    scan_plugin_root(&project_dir.join("plugins"), &mut found);
-    found
+    scan_plugin_root(
+        &project_dir.join("plugins"),
+        PluginSource::ProjectLocal,
+        &mut found,
+        &mut warnings,
+    );
+    (found, warnings)
+}
+
+/// Discovers declarative `rbuild-plugin.toml` packs (see `discover_declarative_plugins_with_warnings`).
+pub fn discover_declarative_plugins(project_dir: &Path) -> BTreeMap<String, PluginManifest> {
+    discover_declarative_plugins_with_warnings(project_dir).0
 }
 
 fn push_unique(dst: &mut Vec<String>, item: String) {
@@ -283,10 +348,19 @@ fn push_unique(dst: &mut Vec<String>, item: String) {
 
 /// Expands declarative plugin pack IDs listed in module `compiler_plugins` into concrete
 /// `external_deps`, `ksp_deps`, `compiler_plugins`, `plugin_args`, `pre_build`, and `post_build`.
-pub fn expand_workspace_plugins(ws: &WorkspaceConfig, project_dir: &Path) -> WorkspaceConfig {
-    let packs = discover_declarative_plugins(project_dir);
+///
+/// Executable entries from project-local packs (`<project>/plugins/*`: `pre_build`/`post_build`
+/// shell hooks and non-builtin `bytecode_transforms` shell commands) are skipped unless
+/// `allow_local_hooks` is true (CLI `--allow-hooks`). Skipped entries are reported as warnings.
+/// Returns `(expanded workspace, warnings)`.
+pub fn expand_workspace_plugins_with_options(
+    ws: &WorkspaceConfig,
+    project_dir: &Path,
+    allow_local_hooks: bool,
+) -> (WorkspaceConfig, Vec<String>) {
+    let (packs, mut warnings) = discover_declarative_plugins_with_warnings(project_dir);
     if packs.is_empty() {
-        return ws.clone();
+        return (ws.clone(), warnings);
     }
     let mut expanded = ws.clone();
     for m in &mut expanded.modules {
@@ -294,6 +368,7 @@ pub fn expand_workspace_plugins(ws: &WorkspaceConfig, project_dir: &Path) -> Wor
         for entry in &m.compiler_plugins {
             let key = entry.trim().to_ascii_lowercase();
             if let Some(pack) = packs.get(&key) {
+                let gate_exec = pack.source == PluginSource::ProjectLocal && !allow_local_hooks;
                 for dep in &pack.external_deps {
                     push_unique(&mut m.external_deps, pack.expand_vars(dep));
                 }
@@ -307,13 +382,38 @@ pub fn expand_workspace_plugins(ws: &WorkspaceConfig, project_dir: &Path) -> Wor
                     push_unique(&mut m.plugin_args, pack.expand_vars(pa));
                 }
                 for h in &pack.pre_build {
-                    m.pre_build.push(pack.expand_vars(h));
+                    let expanded_h = pack.expand_vars(h);
+                    if gate_exec {
+                        warnings.push(format!(
+                            "project-local plugin '{}' pre_build hook skipped (pass --allow-hooks to run): {}",
+                            pack.id, expanded_h
+                        ));
+                    } else {
+                        m.pre_build.push(expanded_h);
+                    }
                 }
                 for h in &pack.post_build {
-                    m.post_build.push(pack.expand_vars(h));
+                    let expanded_h = pack.expand_vars(h);
+                    if gate_exec {
+                        warnings.push(format!(
+                            "project-local plugin '{}' post_build hook skipped (pass --allow-hooks to run): {}",
+                            pack.id, expanded_h
+                        ));
+                    } else {
+                        m.post_build.push(expanded_h);
+                    }
                 }
                 for bt in &pack.bytecode_transforms {
-                    push_unique(&mut m.bytecode_transforms, pack.expand_vars(bt));
+                    let expanded_bt = pack.expand_vars(bt);
+                    let is_builtin_transform = expanded_bt.trim().eq_ignore_ascii_case("hilt");
+                    if gate_exec && !is_builtin_transform {
+                        warnings.push(format!(
+                            "project-local plugin '{}' bytecode transform skipped (pass --allow-hooks to run): {}",
+                            pack.id, expanded_bt
+                        ));
+                    } else {
+                        push_unique(&mut m.bytecode_transforms, expanded_bt);
+                    }
                 }
             } else {
                 push_unique(&mut new_cp, entry.clone());
@@ -321,7 +421,12 @@ pub fn expand_workspace_plugins(ws: &WorkspaceConfig, project_dir: &Path) -> Wor
         }
         m.compiler_plugins = new_cp;
     }
-    expanded
+    (expanded, warnings)
+}
+
+/// Expands plugin packs with project-local hooks/transforms disabled (the safe default).
+pub fn expand_workspace_plugins(ws: &WorkspaceConfig, project_dir: &Path) -> WorkspaceConfig {
+    expand_workspace_plugins_with_options(ws, project_dir, false).0
 }
 
 /// Scaffolds a reusable declarative plugin pack at `<project_dir>/plugins/<id>/`.
@@ -1517,14 +1622,22 @@ pub fn print_plugins_command(
     }
 
     if let Some(pdir) = project_dir {
-        let decl = discover_declarative_plugins(pdir);
+        let (decl, plugin_warnings) = discover_declarative_plugins_with_warnings(pdir);
+        for w in &plugin_warnings {
+            println!("  [WARN] {w}");
+        }
         println!("\nDeclarative plugin packs (rbuild-plugin.toml):");
         if decl.is_empty() {
             println!("  (none discovered — run 'rbuild plugin-new <name>' to create one)");
         } else {
             for pack in decl.values() {
+                let source = match pack.source {
+                    PluginSource::UserConfig => "user",
+                    PluginSource::EnvDir => "env",
+                    PluginSource::ProjectLocal => "project",
+                };
                 println!(
-                    "  [ok] {:<18} {:<10} {}",
+                    "  [ok] {:<18} {:<10} {} ({source})",
                     pack.id, pack.version, pack.description
                 );
             }
@@ -1741,6 +1854,108 @@ mod tests {
     }
 
     #[test]
+    fn gates_project_local_plugin_hooks_and_warns_on_shadowing() {
+        let base =
+            std::env::temp_dir().join(format!("rbuild_test_plugin_gate_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let global_root = base.join("global-plugins");
+        let project_root = base.join("project");
+        let global_pack = global_root.join("shared-pack");
+        let local_pack = project_root.join("plugins/shared-pack");
+        fs::create_dir_all(&global_pack).unwrap();
+        fs::create_dir_all(&local_pack).unwrap();
+        let manifest = |hook: &str| {
+            format!(
+                r#"
+[plugin]
+id = "shared-pack"
+version = "1.0.0"
+
+[hooks]
+pre_build = ["{hook}"]
+post_build = ["{hook} post"]
+"#
+            )
+        };
+        fs::write(
+            global_pack.join("rbuild-plugin.toml"),
+            manifest("echo global"),
+        )
+        .unwrap();
+        fs::write(
+            local_pack.join("rbuild-plugin.toml"),
+            manifest("echo local"),
+        )
+        .unwrap();
+
+        // Scan global then project-local into the same map: warn about shadowing.
+        let mut found = BTreeMap::new();
+        let mut scan_warnings = Vec::new();
+        scan_plugin_root(
+            &global_root,
+            PluginSource::UserConfig,
+            &mut found,
+            &mut scan_warnings,
+        );
+        scan_plugin_root(
+            &project_root.join("plugins"),
+            PluginSource::ProjectLocal,
+            &mut found,
+            &mut scan_warnings,
+        );
+        assert_eq!(
+            found.get("shared-pack").unwrap().source,
+            PluginSource::ProjectLocal
+        );
+        assert!(
+            scan_warnings.iter().any(|w| {
+                w.contains("project-local plugin 'shared-pack'")
+                    && w.contains("shadows global plugin 'shared-pack'")
+            }),
+            "expected shadow warning, got {scan_warnings:?}"
+        );
+
+        let ws_toml = r#"
+name = "app"
+package = "com.example.app"
+compiler_plugins = ["shared-pack"]
+"#;
+        let ws =
+            crate::config::parse_workspace_toml(ws_toml, &project_root, Path::new("rbuild.toml"))
+                .unwrap();
+
+        // Default (no --allow-hooks): project-local hooks are skipped with warnings.
+        let (gated, gated_warnings) =
+            expand_workspace_plugins_with_options(&ws, &project_root, false);
+        assert!(gated.modules[0].pre_build.is_empty());
+        assert!(gated.modules[0].post_build.is_empty());
+        assert!(
+            gated_warnings
+                .iter()
+                .any(|w| w.contains("pre_build hook skipped") && w.contains("--allow-hooks")),
+            "{gated_warnings:?}"
+        );
+        assert!(
+            gated_warnings
+                .iter()
+                .any(|w| w.contains("post_build hook skipped") && w.contains("--allow-hooks")),
+            "{gated_warnings:?}"
+        );
+
+        // With --allow-hooks: hooks are expanded.
+        let (allowed, allowed_warnings) =
+            expand_workspace_plugins_with_options(&ws, &project_root, true);
+        assert_eq!(allowed.modules[0].pre_build, vec!["echo local".to_string()]);
+        assert_eq!(
+            allowed.modules[0].post_build,
+            vec!["echo local post".to_string()]
+        );
+        assert!(allowed_warnings.is_empty(), "{allowed_warnings:?}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn formats_ndk_compat_checks_for_termux_glibc_and_arch_mismatch() {
         let p_glibc = NdkProbe {
             revision: Some("31.0.13000000".to_string()),
@@ -1855,7 +2070,21 @@ compiler_plugins = ["hilt-pack"]
 "#;
         let ws_pack =
             crate::config::parse_workspace_toml(raw_pack, &base, Path::new("rbuild.toml")).unwrap();
-        let expanded = expand_workspace_plugins(&ws_pack, &base);
+        // Without --allow-hooks, custom shell transforms from project-local packs are skipped
+        // (the built-in 'hilt' transform is pure Rust and stays enabled).
+        let (gated, gated_warnings) = expand_workspace_plugins_with_options(&ws_pack, &base, false);
+        assert_eq!(
+            gated.modules[0].bytecode_transforms,
+            vec!["hilt".to_string()]
+        );
+        assert!(
+            gated_warnings
+                .iter()
+                .any(|w| w.contains("bytecode transform skipped") && w.contains("--allow-hooks")),
+            "expected --allow-hooks warning, got {gated_warnings:?}"
+        );
+        // With --allow-hooks, the shell transform is kept.
+        let (expanded, _) = expand_workspace_plugins_with_options(&ws_pack, &base, true);
         assert_eq!(expanded.modules[0].bytecode_transforms.len(), 2);
         assert_eq!(expanded.modules[0].bytecode_transforms[0], "hilt");
         assert!(expanded.modules[0].bytecode_transforms[1].ends_with("/plugins/hilt-pack/extra.sh"));

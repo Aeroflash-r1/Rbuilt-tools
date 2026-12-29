@@ -77,6 +77,7 @@ struct CliArgs {
     shrink: Option<bool>,
     no_cache: bool,
     no_daemon: bool,
+    allow_hooks: bool,
     offline: bool,
     remote_cache: Option<String>,
     remote_cache_push: bool,
@@ -235,6 +236,10 @@ fn print_usage() {
             "Bypass persistent JVM daemons or action CAS cache",
         ),
         (
+            "--allow-hooks",
+            "Allow project-local plugin packs to run shell hooks / bytecode transforms",
+        ),
+        (
             "--remote-cache <url>",
             "HTTP remote CAS base URL (RBUILD_REMOTE_CACHE)",
         ),
@@ -329,6 +334,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut shrink = None;
     let mut no_cache = false;
     let mut no_daemon = false;
+    let mut allow_hooks = env::var("RBUILD_ALLOW_HOOKS").is_ok_and(|v| v == "1" || v == "true");
     let mut offline = env::var("RBUILD_OFFLINE").is_ok_and(|v| v == "1" || v == "true");
     let mut remote_cache = env::var("RBUILD_REMOTE_CACHE")
         .ok()
@@ -393,6 +399,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             "--no-shrink" => shrink = Some(false),
             "--no-cache" => no_cache = true,
             "--no-daemon" => no_daemon = true,
+            "--allow-hooks" => allow_hooks = true,
             "--offline" => offline = true,
             "--remote-cache" => {
                 i += 1;
@@ -521,6 +528,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                     shrink,
                     no_cache,
                     no_daemon,
+                    allow_hooks,
                     offline,
                     remote_cache,
                     remote_cache_push,
@@ -578,6 +586,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         shrink,
         no_cache,
         no_daemon,
+        allow_hooks,
         offline,
         remote_cache,
         remote_cache_push,
@@ -660,6 +669,7 @@ fn make_variant_opts<'a>(
         offline: cli.offline,
         signing_override,
         compose_reports_dir: cli.compose_reports.as_deref(),
+        allow_hooks: cli.allow_hooks,
     };
     Ok((opts, variant.label()))
 }
@@ -1380,7 +1390,14 @@ fn run() -> Result<(), String> {
             let st = ui::Style::stdout();
             let tc = discover_toolchain(&cli.overrides)?;
             let raw_ws = load_workspace(&cli.project_dir)?;
-            let ws = plugins::expand_workspace_plugins(&raw_ws, &cli.project_dir);
+            let (ws, plugin_warnings) = plugins::expand_workspace_plugins_with_options(
+                &raw_ws,
+                &cli.project_dir,
+                cli.allow_hooks,
+            );
+            for w in &plugin_warnings {
+                eprintln!("  {} {w}", st.tag_warn("WARN"));
+            }
             let cache_root = cli
                 .cache_dir
                 .unwrap_or_else(|| default_cache_dir(&cli.project_dir));
@@ -1847,6 +1864,14 @@ mod tests {
             Ok(_) => panic!("expected unknown flag to fail"),
         };
         assert!(err.contains("Unknown flag"), "unexpected error: {err}");
+
+        // --allow-hooks is a recognized build flag (default false).
+        let default_cli =
+            parse_args(&args(&["build", "demo"])).expect("default build args should parse");
+        assert!(!default_cli.allow_hooks);
+        let hooks_cli = parse_args(&args(&["build", "demo", "--allow-hooks"]))
+            .expect("--allow-hooks should parse");
+        assert!(hooks_cli.allow_hooks);
     }
 
     #[test]

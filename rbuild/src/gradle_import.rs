@@ -154,7 +154,12 @@ pub fn import_gradle_project(project_dir: &Path, force: bool) -> Result<ImportRe
                 .to_string()
         });
 
-    let mut included = parse_included_modules(&settings_text);
+    let (mut included, skipped_includes) = parse_included_modules_with_skipped(&settings_text);
+    for bad in &skipped_includes {
+        warnings.push(format!(
+            "skipped unsafe module path '{bad}' (must be relative and inside the project)"
+        ));
+    }
     if included.is_empty() {
         if project_dir.join("app/build.gradle.kts").is_file()
             || project_dir.join("app/build.gradle").is_file()
@@ -179,7 +184,14 @@ pub fn import_gradle_project(project_dir: &Path, force: bool) -> Result<ImportRe
     let cache_root = project_dir.join(".rbuild-cache");
     let mut modules = Vec::new();
     let mut total_deps = 0usize;
+    let mut used_module_names: HashSet<String> = HashSet::new();
     for rel in included {
+        if !is_safe_module_rel(&rel) {
+            warnings.push(format!(
+                "skipped unsafe module path '{rel}' (must be relative and inside the project)"
+            ));
+            continue;
+        }
         let mod_dir = if rel == "." {
             project_dir.to_path_buf()
         } else {
@@ -199,11 +211,12 @@ pub fn import_gradle_project(project_dir: &Path, force: bool) -> Result<ImportRe
             warnings.push(format!("skipped :{rel} (not an Android module)"));
             continue;
         }
-        let name = if rel == "." {
+        let base_name = if rel == "." {
             ws_name.clone()
         } else {
             rel.rsplit('/').next().unwrap_or(&rel).to_string()
         };
+        let name = unique_module_name(&base_name, &rel, &mut used_module_names);
         let parsed = parse_gradle_module(
             &name,
             &rel,
@@ -239,8 +252,31 @@ pub fn import_gradle_project(project_dir: &Path, force: bool) -> Result<ImportRe
     })
 }
 
-fn parse_included_modules(settings_text: &str) -> Vec<String> {
+/// True when a Gradle module path (relative to the project root, as produced
+/// from `include(":a:b")` -> `a/b`) stays strictly inside the project tree.
+/// Rejects absolute paths, `..`/`.` segments, backslashes, and control chars.
+fn is_safe_module_rel(rel: &str) -> bool {
+    if rel == "." {
+        return true;
+    }
+    if rel.is_empty()
+        || rel.contains('\\')
+        || rel.contains('\0')
+        || rel.chars().any(|c| (c as u32) < 0x20)
+        || rel.starts_with('/')
+        || Path::new(rel).is_absolute()
+    {
+        return false;
+    }
+    rel.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Parses `include(...)` entries, returning `(safe module paths, rejected paths)`.
+/// Traversal/absolute paths are rejected at parse time.
+fn parse_included_modules_with_skipped(settings_text: &str) -> (Vec<String>, Vec<String>) {
     let mut out = Vec::new();
+    let mut skipped = Vec::new();
     for line in settings_text.lines() {
         let t = strip_line_comment(line).trim();
         if !(t.starts_with("include(") || t.starts_with("include ")) {
@@ -248,12 +284,116 @@ fn parse_included_modules(settings_text: &str) -> Vec<String> {
         }
         for q in extract_quoted_strings(t) {
             let cleaned = q.trim_start_matches(':').replace(':', "/");
-            if !cleaned.is_empty() && !out.contains(&cleaned) {
+            if cleaned.is_empty() {
+                continue;
+            }
+            if !is_safe_module_rel(&cleaned) {
+                if !skipped.contains(&cleaned) {
+                    skipped.push(cleaned);
+                }
+                continue;
+            }
+            if !out.contains(&cleaned) {
                 out.push(cleaned);
             }
         }
     }
-    out
+    (out, skipped)
+}
+
+#[cfg(test)]
+fn parse_included_modules(settings_text: &str) -> Vec<String> {
+    parse_included_modules_with_skipped(settings_text).0
+}
+
+/// Lexically normalizes a path (resolves `.` and `..` without touching the
+/// filesystem). Returns None if `..` would climb above the path's root.
+fn normalize_path_lexical(path: &Path) -> Option<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    Some(out)
+}
+
+/// Resolves `rel` against `base` and returns the lexical result only if it
+/// stays within `root` (so `../keystore.properties` from `root/app` is fine,
+/// but `../../evil.properties` or an absolute path is rejected).
+fn resolve_within(root: &Path, base: &Path, rel: &str) -> Option<std::path::PathBuf> {
+    if rel.is_empty()
+        || rel.contains('\\')
+        || rel.contains('\0')
+        || rel.chars().any(|c| (c as u32) < 0x20)
+        || rel.starts_with('/')
+        || Path::new(rel).is_absolute()
+    {
+        return None;
+    }
+    let root_norm = normalize_path_lexical(root)?;
+    let resolved = normalize_path_lexical(&base.join(rel))?;
+    if resolved.starts_with(&root_norm) {
+        Some(resolved)
+    } else {
+        None
+    }
+}
+
+/// Sanitizes a candidate module name for `[modules.<name>]` (alphanumeric,
+/// `_`, `-` only).
+fn sanitize_module_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "module".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Chooses a unique module name: the last path segment if unused, otherwise a
+/// qualified name derived from the full relative path (`feature-login`), with a
+/// numeric suffix as a last resort.
+fn unique_module_name(base: &str, rel: &str, used: &mut HashSet<String>) -> String {
+    let base_clean = sanitize_module_name(base);
+    let candidate = if !used.contains(&base_clean) {
+        base_clean
+    } else {
+        let qualified = sanitize_module_name(&rel.replace('/', "-"));
+        if !used.contains(&qualified) {
+            qualified
+        } else {
+            let mut n = 2usize;
+            loop {
+                let c = format!("{qualified}-{n}");
+                if !used.contains(&c) {
+                    break c;
+                }
+                n += 1;
+            }
+        }
+    };
+    used.insert(candidate.clone());
+    candidate
 }
 
 fn collect_release_signing_ref(text: &str) -> Option<String> {
@@ -359,16 +499,26 @@ fn load_keystore_properties(
     candidate_names.push("signing.properties".to_string());
 
     for name in &candidate_names {
-        let p = Path::new(name);
-        let candidates = [
-            project_dir.join(p),
-            mod_dir.join(p),
-            if name.starts_with("../") {
-                mod_dir.join(p)
-            } else {
-                project_dir.join("app").join(p)
-            },
-        ];
+        // Only read property files resolved inside the project root:
+        // absolute paths and `..` escapes are rejected (a leading `../` is
+        // allowed when it resolves from mod_dir to somewhere inside the project).
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        let mut push_cand = |p: Option<std::path::PathBuf>| {
+            if let Some(p) = p {
+                if !candidates.contains(&p) {
+                    candidates.push(p);
+                }
+            }
+        };
+        if name.starts_with("../") {
+            push_cand(resolve_within(project_dir, mod_dir, name));
+            push_cand(resolve_within(project_dir, project_dir, name));
+        } else {
+            push_cand(resolve_within(project_dir, project_dir, name));
+            push_cand(resolve_within(project_dir, mod_dir, name));
+            push_cand(resolve_within(project_dir, &project_dir.join("app"), name));
+        }
+        drop(push_cand);
         for cand in &candidates {
             if cand.is_file() {
                 if let Ok(content) = fs::read_to_string(cand) {
@@ -2783,6 +2933,108 @@ mod tests {
             include(":core", ":phone", ":wear")
         "#;
         assert_eq!(parse_included_modules(s), vec!["core", "phone", "wear"]);
+    }
+
+    #[test]
+    fn rejects_traversal_and_absolute_module_paths() {
+        let s = r#"
+            include(":app", ":../evil", ":/etc/passwd", ":feature:login", ":a/../../b", ":evil\\win")
+        "#;
+        assert_eq!(parse_included_modules(s), vec!["app", "feature/login"]);
+        assert!(!is_safe_module_rel("../evil"));
+        assert!(!is_safe_module_rel("/abs"));
+        assert!(!is_safe_module_rel("a/../../b"));
+        assert!(!is_safe_module_rel("a\\b"));
+        assert!(is_safe_module_rel("."));
+        assert!(is_safe_module_rel("feature/login"));
+    }
+
+    #[test]
+    fn properties_resolution_stays_inside_project_root() {
+        let root = Path::new("/tmp/proj");
+        let app = Path::new("/tmp/proj/app");
+        assert_eq!(
+            resolve_within(root, app, "../keystore.properties"),
+            Some(std::path::PathBuf::from("/tmp/proj/keystore.properties"))
+        );
+        assert_eq!(
+            resolve_within(root, root, "keystore.properties"),
+            Some(std::path::PathBuf::from("/tmp/proj/keystore.properties"))
+        );
+        // Escaping the project root is rejected.
+        assert_eq!(resolve_within(root, root, "../keystore.properties"), None);
+        assert_eq!(resolve_within(root, app, "../../evil.properties"), None);
+        assert_eq!(
+            resolve_within(root, app, "a/../../../evil.properties"),
+            None
+        );
+        assert_eq!(resolve_within(root, app, "/etc/evil.properties"), None);
+        assert_eq!(resolve_within(root, app, "..\\evil.properties"), None);
+        // `a/../../x` from proj/app resolves to proj/x (still inside the project).
+        assert_eq!(
+            resolve_within(root, app, "a/../../x.properties"),
+            Some(std::path::PathBuf::from("/tmp/proj/x.properties"))
+        );
+    }
+
+    #[test]
+    fn nested_modules_with_same_leaf_name_get_unique_names() {
+        let mut used = HashSet::new();
+        assert_eq!(
+            unique_module_name("login", "feature/login", &mut used),
+            "login"
+        );
+        assert_eq!(
+            unique_module_name("login", "admin/login", &mut used),
+            "admin-login"
+        );
+        assert_eq!(
+            unique_module_name("login", "other/login", &mut used),
+            "other-login"
+        );
+        // A root module named like a leaf collides cleanly too.
+        let mut used2 = HashSet::new();
+        assert_eq!(unique_module_name("MyApp", ".", &mut used2), "MyApp");
+        assert_eq!(
+            unique_module_name("MyApp", "feature/MyApp", &mut used2),
+            "feature-MyApp"
+        );
+        assert_eq!(unique_module_name("bad name", "x/y", &mut used), "bad-name");
+    }
+
+    #[test]
+    fn import_gradle_skips_unsafe_modules_and_disambiguates_nested_names() {
+        let temp =
+            std::env::temp_dir().join(format!("rbuild_test_gradle_nested_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(temp.join("feature/login")).unwrap();
+        fs::create_dir_all(temp.join("admin/login")).unwrap();
+        fs::create_dir_all(temp.join("../rbuild-evil-outside")).unwrap();
+        fs::write(
+            temp.join("settings.gradle.kts"),
+            r#"
+            rootProject.name = "nestedapp"
+            include(":feature:login", ":admin:login", ":../rbuild-evil-outside")
+            "#,
+        )
+        .unwrap();
+        let app_build = r#"
+            plugins { id("com.android.library") }
+            android { namespace = "com.example.nested" }
+        "#;
+        fs::write(temp.join("feature/login/build.gradle.kts"), app_build).unwrap();
+        fs::write(temp.join("admin/login/build.gradle.kts"), app_build).unwrap();
+        let report = import_gradle_project(&temp, true).expect("import");
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("skipped unsafe module path")));
+        let raw = fs::read_to_string(temp.join("rbuild.toml")).unwrap();
+        assert!(raw.contains("[modules.login]"), "{raw}");
+        assert!(raw.contains("[modules.admin-login]"), "{raw}");
+        assert!(!raw.contains("evil"), "{raw}");
+        let _ = fs::remove_dir_all(&temp);
+        let _ = fs::remove_dir_all(temp.parent().unwrap().join("rbuild-evil-outside"));
     }
 
     #[test]

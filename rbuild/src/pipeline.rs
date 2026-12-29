@@ -33,8 +33,9 @@ use crate::manifest::validate_manifest;
 use crate::manifest_merge::merge_manifests_with_variant;
 use crate::ndk::{build_module_native, check_elf_16k_alignment, ELF_PAGE_SIZE_16K};
 use crate::plugins::{
-    append_resolved_plugin_args, expand_workspace_plugins, generate_google_services_xml,
-    resolve_google_services_json, resolve_module_compiler_plugins, run_build_hooks,
+    append_resolved_plugin_args, expand_workspace_plugins_with_options,
+    generate_google_services_xml, resolve_google_services_json, resolve_module_compiler_plugins,
+    run_build_hooks,
 };
 use crate::resolver::resolve_dependencies_with_excludes;
 use crate::ui::{fmt_bytes, format_command_failure, LiveProgress};
@@ -54,6 +55,8 @@ pub struct BuildOptions<'a> {
     pub offline: bool,
     pub signing_override: Option<&'a SigningConfig>,
     pub compose_reports_dir: Option<&'a Path>,
+    /// Allow project-local plugin packs to run shell hooks / custom bytecode transforms.
+    pub allow_hooks: bool,
 }
 
 pub struct StageReport {
@@ -1388,7 +1391,9 @@ fn build_workspace_target_inner(
     let mut warnings = Vec::new();
     let build_type = opts.build_type;
 
-    let expanded_ws = expand_workspace_plugins(ws, project_dir);
+    let (expanded_ws, plugin_warnings) =
+        expand_workspace_plugins_with_options(ws, project_dir, opts.allow_hooks);
+    warnings.extend(plugin_warnings);
     let ws = &expanded_ws;
 
     validate_workspace_policies(ws)?;
@@ -4956,6 +4961,7 @@ shrink = true
             offline: false,
             signing_override: Some(&signing),
             compose_reports_dir: None,
+            allow_hooks: false,
         };
         let debug_res = build_workspace_target(&ws, &proj, "app", debug_opts, &tc, &cas, &out_dir)
             .expect("debug fixture build");
@@ -4982,6 +4988,7 @@ shrink = true
             offline: false,
             signing_override: Some(&signing),
             compose_reports_dir: None,
+            allow_hooks: false,
         };
         let min_res = build_workspace_target(&ws, &proj, "app", min_opts, &tc, &cas, &out_dir)
             .expect("minified fixture build");

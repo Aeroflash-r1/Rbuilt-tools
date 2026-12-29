@@ -2,9 +2,28 @@ use std::collections::{HashMap, HashSet};
 
 use crate::config::{AppTarget, ModuleKind, WorkspaceConfig};
 
+/// Maximum accepted Android `versionCode` (Google Play limit).
+const MAX_VERSION_CODE: u32 = 2_100_000_000;
+
+/// Rejects duplicate module names, which would otherwise silently collapse in
+/// the name-keyed build order and dependency resolution.
+fn validate_unique_module_names(ws: &WorkspaceConfig) -> Result<(), String> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    for m in &ws.modules {
+        if !seen.insert(m.name.as_str()) {
+            return Err(format!(
+                "duplicate module name '{}': each module in the workspace must have a unique name",
+                m.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Returns all transitive dependencies + `target_name` in topological build order
 /// (libraries first, target app last). Detects missing deps and dependency cycles.
 pub fn resolve_build_order(ws: &WorkspaceConfig, target_name: &str) -> Result<Vec<String>, String> {
+    validate_unique_module_names(ws)?;
     let by_name: HashMap<&str, usize> = ws
         .modules
         .iter()
@@ -72,20 +91,35 @@ pub fn resolve_build_order(ws: &WorkspaceConfig, target_name: &str) -> Result<Ve
     Ok(order)
 }
 
-/// Validates workspace-wide Google Play rules across phone and Wear OS app modules.
+/// Validates workspace-wide Google Play rules across phone and Wear OS app modules,
+/// plus unique module names and valid/unique app version codes.
 pub fn validate_workspace_policies(ws: &WorkspaceConfig) -> Result<(), String> {
+    validate_unique_module_names(ws)?;
     let mut seen_app_versions: Vec<(&str, AppTarget, u32)> = Vec::new();
     for m in &ws.modules {
         if m.kind != ModuleKind::App {
             continue;
         }
+        if m.version_code == 0 || m.version_code > MAX_VERSION_CODE {
+            return Err(format!(
+                "module '{}' has invalid version_code {} (must be between 1 and {})",
+                m.name, m.version_code, MAX_VERSION_CODE
+            ));
+        }
         for (other_name, other_target, other_ver) in &seen_app_versions {
-            if *other_target != m.target && *other_ver == m.version_code {
+            if *other_ver != m.version_code {
+                continue;
+            }
+            if *other_target != m.target {
                 return Err(format!(
                     "Wear OS / Phone version_code collision: '{}' ({:?}) and '{}' ({:?}) both use version_code = {}. Google Play requires distinct version codes across form factors.",
                     other_name, other_target, m.name, m.target, m.version_code
                 ));
             }
+            return Err(format!(
+                "duplicate version_code collision: '{}' and '{}' both use version_code = {}. Each app module must have a unique version_code.",
+                other_name, m.name, m.version_code
+            ));
         }
         seen_app_versions.push((m.name.as_str(), m.target, m.version_code));
     }
@@ -189,6 +223,71 @@ mod tests {
         };
         let err = resolve_build_order(&ws, "a").unwrap_err();
         assert!(err.contains("cycle"));
+    }
+
+    fn workspace_with(modules: Vec<ModuleConfig>) -> WorkspaceConfig {
+        WorkspaceConfig {
+            name: "t".to_string(),
+            modules,
+            signing: None,
+            flavors: vec![],
+            build_types: vec![],
+            pre_build: vec![],
+            post_build: vec![],
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_module_names() {
+        let ws = workspace_with(vec![
+            mk_mod("app", ModuleKind::App, AppTarget::Phone, 1, &[]),
+            mk_mod("app", ModuleKind::Library, AppTarget::Phone, 1, &[]),
+        ]);
+        let err = validate_workspace_policies(&ws).unwrap_err();
+        assert!(err.contains("duplicate module name 'app'"), "{err}");
+        let err2 = resolve_build_order(&ws, "app").unwrap_err();
+        assert!(err2.contains("duplicate module name 'app'"), "{err2}");
+    }
+
+    #[test]
+    fn rejects_duplicate_and_invalid_version_codes() {
+        // Same-target duplicate version_code.
+        let ws = workspace_with(vec![
+            mk_mod("phoneA", ModuleKind::App, AppTarget::Phone, 5, &[]),
+            mk_mod("phoneB", ModuleKind::App, AppTarget::Phone, 5, &[]),
+        ]);
+        let err = validate_workspace_policies(&ws).unwrap_err();
+        assert!(err.contains("duplicate version_code collision"), "{err}");
+
+        // Zero and out-of-range version codes.
+        let ws_zero = workspace_with(vec![mk_mod(
+            "app",
+            ModuleKind::App,
+            AppTarget::Phone,
+            0,
+            &[],
+        )]);
+        assert!(validate_workspace_policies(&ws_zero)
+            .unwrap_err()
+            .contains("invalid version_code 0"));
+        let ws_big = workspace_with(vec![mk_mod(
+            "app",
+            ModuleKind::App,
+            AppTarget::Phone,
+            MAX_VERSION_CODE + 1,
+            &[],
+        )]);
+        assert!(validate_workspace_policies(&ws_big)
+            .unwrap_err()
+            .contains("invalid version_code"));
+
+        // Distinct version codes pass, including libraries sharing numbers.
+        let ws_ok = workspace_with(vec![
+            mk_mod("phone", ModuleKind::App, AppTarget::Phone, 100, &["lib"]),
+            mk_mod("wear", ModuleKind::App, AppTarget::Wear, 200, &["lib"]),
+            mk_mod("lib", ModuleKind::Library, AppTarget::Phone, 100, &[]),
+        ]);
+        assert!(validate_workspace_policies(&ws_ok).is_ok());
     }
 
     #[test]

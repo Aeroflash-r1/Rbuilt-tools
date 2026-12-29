@@ -73,7 +73,14 @@ jobs:
           rm -rf dist && mkdir -p dist
           for target in aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
             bin="rbuild/target/$target/release/rbuild"
-            pkg="rbuild-${VERSION}-${target}"
+            # Friendly asset name: drop Rust's "unknown" vendor field
+            # (aarch64-unknown-linux-musl -> aarch64-linux-musl).
+            case "$target" in
+              aarch64-unknown-linux-musl) label="aarch64-linux-musl" ;;
+              x86_64-unknown-linux-musl) label="x86_64-linux-musl" ;;
+              *) label="$target" ;;
+            esac
+            pkg="rbuild-${VERSION}-${label}"
             stage="dist/$pkg"
             mkdir -p "$stage"
             cp "$bin" "$stage/rbuild"

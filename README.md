@@ -24,7 +24,7 @@ Or install a prebuilt binary from the [Releases](https://github.com/Aeroflash-r1
 
 ```bash
 pkg install -y curl
-VER=1.2.1
+VER=1.3.0
 curl -fsSLO https://github.com/Aeroflash-r1/Rbuilt-tools/releases/download/v$VER/rbuild-$VER-aarch64-linux-musl.tar.gz
 curl -fsSLO https://github.com/Aeroflash-r1/Rbuilt-tools/releases/download/v$VER/SHA256SUMS
 grep "rbuild-$VER-aarch64-linux-musl.tar.gz" SHA256SUMS | sha256sum -c -
